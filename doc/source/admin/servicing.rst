@@ -9,8 +9,19 @@ Overview
 
 In order to better enable operators to modify existing nodes, Ironic has
 introduced the model of Node Servicing, where you can take a node in
-``active`` state, modify it using steps similar to Deploy Steps or manual
-cleaning through the Cleaning subsystem.
+``active`` or ``available`` state, modify it using steps similar to Deploy
+Steps or manual cleaning through the Cleaning subsystem. A node is returned to
+the state it was serviced from once servicing completes.
+
+Servicing a node in ``available`` state is intended for work such as
+updating the firmware of nodes which are waiting to be deployed, without
+taking them out of the pool of deployable nodes for longer than necessary.
+The node is returned straight to ``available``: it is **not** cleaned
+afterwards. Operators control which service steps can be run, and are
+responsible for those steps leaving the node in a state fit for the next
+deployment. If servicing of such a node fails and is aborted, the node is
+moved to ``manageable`` instead, as it may have been left in any state. It
+has to be cleaned, using the ``provide`` verb, before it can be deployed.
 
 For more information on cleaning, please see :ref:`cleaning`.
 
@@ -54,16 +65,18 @@ In order for manual cleaning to work, you may need to configure a
 Starting manual servicing via API
 ---------------------------------
 
-Servicing can only be performed when a node is in the ``active``
-provision state. The REST API request to initiate it is available in
-API version 1.87 and higher::
+Servicing can only be performed when a node is in the ``active`` or
+``available`` provision state. The REST API request to initiate it is
+available in API version 1.87 and higher, and servicing a node in the
+``available`` provision state requires API version 1.116 or higher::
 
     PUT /v1/nodes/<node_ident>/states/provision
 
 (Additional information is available `here <https://docs.openstack.org/api-ref/baremetal/index.html?expanded=change-node-provision-state-detail#change-node-provision-state>`_.)
 
 This API will allow operators to put a node directly into ``servicing``
-provision state from ``active`` provision state via 'target': 'service'.
+provision state from ``active`` or ``available`` provision state via
+'target': 'service'.
 The PUT will also require the argument 'service_steps' to be specified. This
 is an ordered list of steps. A step is represented by a
 dictionary (JSON), in the form::
@@ -158,6 +171,28 @@ To use a runbook for servicing:
 
 Ensure that the runbook matches one of the node's traits before using it
 for servicing. For more information on the runbook API usage, see :ref:`runbooks`.
+
+Aborting failed servicing
+-------------------------
+
+After a service step fails, check the node's maintenance status. If
+maintenance is enabled, clear it before requesting an abort; this also
+clears the service failure fault.
+
+For a node serviced from ``available``, abort tears down servicing before
+moving the node to ``manageable``. If teardown fails, the node remains in
+``service failed`` with target ``available``, so the abort can be retried.
+If ``service_step`` is still populated when teardown fails, for example
+when aborting an ongoing step or after a deferred abort, the error handler
+sets maintenance again. Clear maintenance again before retrying the abort.
+
+Failures handled by the servicing error handler clear ``service_step``.
+A subsequent abort teardown failure therefore does not by itself re-enable
+maintenance. Asynchronous failures reported by the Ironic Python Agent
+(IPA) can instead leave ``service_step`` populated without enabling
+maintenance or setting a service failure fault. An abort teardown failure
+can then enable maintenance as described above. Check the node's
+maintenance status before retrying.
 
 Available Steps in Ironic
 -------------------------
@@ -260,7 +295,10 @@ Available steps in Ironic-Python-Agent
 Servicing Network
 =================
 
-If you are using the Neutron DHCP provider (the default) you will also need to
-ensure you have configured a servicing network. This network will be used to
-boot the ramdisk for in-band service operations. This setting is configured
-utilizing the :oslo.config:option:`neutron.servicing_network` configuration parameter.
+For nodes using the ``neutron`` network interface, ramdisk-based servicing
+requires a servicing network. Set
+:oslo.config:option:`neutron.servicing_network` to a Neutron network UUID or
+unique name, or set ``driver_info.servicing_network`` on the node. This
+network is used to boot the servicing ramdisk. The
+:oslo.config:option:`neutron.provisioning_network` setting is not used as a
+fallback.
