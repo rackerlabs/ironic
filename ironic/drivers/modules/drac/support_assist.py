@@ -27,7 +27,8 @@ CONF = cfg.CONF
 METHOD_ARGUMENTS = {
     'support_assist_get_eula_status': set(),
     'support_assist_accept_eula': set(),
-    'support_assist_collect': {'data_types', 'filter_data'},
+    'support_assist_collect': {'data_types', 'filter_data',
+                               'verify_certificate'},
 }
 
 
@@ -50,6 +51,9 @@ def validate(method, **kwargs):
         if not isinstance(kwargs.get('filter_data', False), bool):
             raise exception.InvalidParameterValue(
                 _('filter_data must be a boolean'))
+        if not isinstance(kwargs.get('verify_certificate', True), bool):
+            raise exception.InvalidParameterValue(
+                _('verify_certificate must be a boolean'))
         _share()
 
 
@@ -88,8 +92,11 @@ def get_eula_status(task, **kwargs):
         task, 'get SupportAssist EULA status',
         lambda m: m.lifecycle_service.support_assist_get_eula_status())
     try:
+        messages = result.get('@Message.ExtendedInfo', [])
+        if isinstance(messages, dict):
+            messages = [messages]
         codes = {item.get('MessageId', '').rsplit('.', 1)[-1]
-                 for item in result.get('@Message.ExtendedInfo', [])}
+                 for item in messages if isinstance(item, dict)}
     except (AttributeError, TypeError):
         raise exception.RedfishError(
             error=_('iDRAC returned a malformed SupportAssist EULA status'))
@@ -129,5 +136,6 @@ def collect(task, **kwargs):
             data_types=[dell_constants.SupportAssistDataType(item)
                         for item in kwargs.get('data_types', ['HWData'])],
             filter_data=kwargs.get('filter_data', False),
+            verify_certificate=kwargs.get('verify_certificate', True),
             **share))
     return {'task_monitor': parse.urlsplit(monitor.task_monitor_uri).path}

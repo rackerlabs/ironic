@@ -1,0 +1,21 @@
+---
+features:
+  - |
+    SupportAssist HTTPS collections enable certificate verification
+    and use iDRAC's existing outbound trust configuration without importing
+    or replacing certificates. The destination certificate must be trusted
+    by iDRAC and match the configured hostname or IP address.
+  - |
+    The idrac-redfish management interface provides the explicit clean and
+    service step ``add_client_trust_certificate``. It adds supplied PEM trust
+    certificates while retaining all existing outbound trust entries, verifies
+    readback, and attempts restoration on failure. Other certificate types and
+    OIDC provider configuration are untouched.
+upgrade:
+  - |
+    HTTPS SupportAssist collections now enable destination certificate
+    verification by default. Existing destinations with untrusted certificates
+    will fail until their CA is provisioned in iDRAC's outbound trust
+    configuration or the caller explicitly passes ``verify_certificate=false``
+    to the ``support_assist_collect`` vendor-passthru method. This optional
+    boolean defaults to ``true``.
