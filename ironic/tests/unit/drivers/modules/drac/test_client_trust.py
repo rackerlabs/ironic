@@ -72,6 +72,10 @@ AMLB1oSCuH2OGJ5+YWTBqvZ9c4CPm77kO9Oozpw7R3V+
 """
 
 
+
+def _sha256(pem):
+    return hashlib.sha256(ssl.PEM_cert_to_DER_cert(pem)).hexdigest()
+
 class ClientTrustTestCase(base.BaseTestCase):
 
     def setUp(self):
@@ -184,6 +188,46 @@ class ClientTrustTestCase(base.BaseTestCase):
         self.assertIs(update_error, error.__cause__)
         self.card.import_client_trust_certificate.assert_called_once_with(
             _CERT_2)
+
+    def test_import_failure_with_empty_original_slot_reports_slot(self):
+        self.card.export_client_trust_certificate.return_value = None
+        self.card.import_client_trust_certificate.side_effect = (
+            RuntimeError('rejected'))
+        error = self.assertRaises(exception.RedfishError,
+                                  client_trust.add_certificate,
+                                  self.card, _CERT_2, _NODE)
+        self.assertIn('the slot is empty', str(error))
+        self.assertIn(_sha256(_CERT_2), str(error))
+
+    def test_partial_import_into_empty_slot_reports_kept_certificates(self):
+        self.card.export_client_trust_certificate.side_effect = [
+            None, _CERT_2, _CERT_2]
+        error = self.assertRaises(exception.RedfishError,
+                                  client_trust.add_certificate,
+                                  self.card, _CERT_1 + _CERT_2, _NODE)
+        message = str(error)
+        self.assertIn('readback differs', message)
+        self.assertIn('the slot now holds SHA-256 fingerprints: %s'
+                      % _sha256(_CERT_2), message)
+        self.assertIn('Requested SHA-256 fingerprints: %s' % ', '.join(
+            sorted([_sha256(_CERT_1), _sha256(_CERT_2)])), message)
+        self.card.import_client_trust_certificate.assert_called_once_with(
+            _CERT_1 + _CERT_2)
+
+    @mock.patch.object(client_trust, 'LOG', autospec=True)
+    def test_empty_slot_failure_when_readback_also_fails(self, log):
+        update_error = RuntimeError('rejected')
+        self.card.export_client_trust_certificate.side_effect = [
+            None, RuntimeError('export broke')]
+        self.card.import_client_trust_certificate.side_effect = update_error
+        error = self.assertRaises(exception.RedfishError,
+                                  client_trust.add_certificate,
+                                  self.card, _CERT_2, _NODE)
+        self.assertIn('rejected', str(error))
+        self.assertIn('could not be read back (export broke)', str(error))
+        self.assertIs(update_error, error.__cause__)
+        self.assertTrue(any('Reading back outbound trust' in c.args[0]
+                            for c in log.warning.call_args_list))
 
     def test_restore_failure_requires_recovery(self):
         self.card.export_client_trust_certificate.side_effect = [

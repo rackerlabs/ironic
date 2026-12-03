@@ -57,6 +57,22 @@ def _readback_matches(card, expected):
     return applied.keys() == expected.keys()
 
 
+def _describe_slot(card, node_uuid):
+    """Describe what outbound trust currently holds, for error reporting."""
+    try:
+        current = card.export_client_trust_certificate()
+        if current is None:
+            return _('the slot is empty')
+        return _('the slot now holds SHA-256 fingerprints: %s') % (
+            _fingerprints(_certificates(current)))
+    except Exception as describe_error:
+        LOG.warning('Reading back outbound trust for node %(node)s after a '
+                    'failed update also failed: %(error)s',
+                    {'node': node_uuid, 'error': describe_error})
+        return _('the slot contents could not be read back '
+                 '(%s)') % describe_error
+
+
 def _restore(card, node_uuid, original, existing, update_error):
     """Restore and verify the original populated outbound trust bundle."""
     try:
@@ -127,11 +143,17 @@ def add_certificate(card, certificate, node_uuid):
                 error=_('Outbound trust update failed: %(error)s; the '
                         'original bundle was restored and verified') % {
                     'error': update_error}) from update_error
+        # The slot cannot be cleared through Redfish, so report what the
+        # firmware kept rather than leaving the operator to inspect it.
         raise exception.RedfishError(
             error=_('Outbound trust update failed: %(error)s; the original '
-                    'slot was empty, so no bundle was restored. Inspect '
-                    'outbound trust before retrying') % {
-                'error': update_error}) from update_error
+                    'slot was empty, so no bundle was restored and '
+                    '%(current)s. Requested SHA-256 fingerprints: '
+                    '%(expected)s. Inspect outbound trust before '
+                    'retrying') % {
+                'error': update_error,
+                'current': _describe_slot(card, node_uuid),
+                'expected': _fingerprints(expected)}) from update_error
     LOG.info('Added outbound trust for node %(node)s (SHA-256 fingerprints: '
              '%(fingerprints)s)',
              {'node': node_uuid, 'fingerprints': _fingerprints(expected)})
