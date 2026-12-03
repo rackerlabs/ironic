@@ -66,7 +66,8 @@ class DracRedfishVendorPassthru(redfish_vendor.RedfishVendorPassthru):
 
     @base.passthru(['POST'], async_call=False,
                    description=_('Collect SupportAssist to the configured '
-                                 'share. Optional: data_types, filter_data.'))
+                                 'share. Optional: data_types, filter_data, '
+                                 'verify_certificate.'))
     def support_assist_collect(self, task, **kwargs):
         """Start collection and return a handle without waiting."""
         return support_assist.collect(task, **kwargs)

@@ -37,6 +37,7 @@ from ironic.conductor import utils as manager_utils
 from ironic.conf import CONF
 from ironic.drivers import base
 from ironic.drivers.modules import deploy_utils
+from ironic.drivers.modules.drac import client_trust
 from ironic.drivers.modules.drac import utils as drac_utils
 from ironic.drivers.modules import inspect_utils
 from ironic.drivers.modules.redfish import management as redfish_management
@@ -148,6 +149,14 @@ def _read_snmpv3_user(task, prefix, username):
                     '%s') % ', '.join(bad))
     return (applied[prefix + 'AuthenticationProtocol'],
             applied[prefix + 'PrivacyProtocol'])
+
+
+_ADD_CLIENT_TRUST_ARGSINFO: dict[str, base.ArgInfo] = {
+    'certificate': {
+        'description': 'PEM public certificates for outbound HTTPS trust',
+        'required': True,
+    },
+}
 
 
 _SET_NTP_ARGSINFO = {
@@ -543,6 +552,23 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         self.clear_job_queue(task)
         LOG.info('Reset iDRAC to known good state for node %(node)s',
                  {'node': task.node.uuid})
+
+    @METRICS.timer('DracRedfishManagement.add_client_trust_certificate')
+    @base.clean_step(priority=0, argsinfo=_ADD_CLIENT_TRUST_ARGSINFO,
+                     requires_ramdisk=False)
+    @base.service_step(priority=0, abortable=False,
+                       argsinfo=_ADD_CLIENT_TRUST_ARGSINFO,
+                       requires_ramdisk=False)
+    def add_client_trust_certificate(self, task, certificate):
+        """Add outbound HTTPS trust while retaining all existing entries.
+
+        This explicit step does not access OIDC configuration or other
+        certificate types. Collection does not invoke it.
+        """
+        drac_utils.execute_oem_manager_method(
+            task, 'add outbound HTTPS trust certificate',
+            lambda manager: client_trust.add_certificate(
+                manager.idrac_card_service, certificate, task.node.uuid))
 
     @METRICS.timer('DracRedfishManagement.set_ntp_servers')
     @base.clean_step(priority=0, argsinfo=_SET_NTP_ARGSINFO,

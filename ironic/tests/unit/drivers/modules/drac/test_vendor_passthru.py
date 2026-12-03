@@ -55,6 +55,18 @@ class DracSupportAssistTestCase(base.TestCase):
                     {'accepted': accepted, 'details': body},
                     self.vendor.support_assist_get_eula_status(self.task))
 
+    def test_eula_status_message_shapes(self):
+        for code, accepted in [('SRV074', True), ('SRV104', False)]:
+            message = {'MessageId': 'IDRAC.2.19.' + code}
+            for messages in (message, [None, 'invalid', message]):
+                with self.subTest(code=code, messages=messages):
+                    body = {'@Message.ExtendedInfo': messages}
+                    self.manager.lifecycle_service.\
+                        support_assist_get_eula_status.return_value = body
+                    self.assertEqual(
+                        {'accepted': accepted, 'details': body},
+                        self.vendor.support_assist_get_eula_status(self.task))
+
     def test_eula_status_unknown(self):
         for body in ({}, None, [], 'invalid',
                      {'@Message.ExtendedInfo': None},
@@ -99,11 +111,23 @@ class DracSupportAssistTestCase(base.TestCase):
             support_assist_collect.assert_called_once_with(
                 data_types=[dell_constants.SupportAssistDataType.HARDWARE],
                 filter_data=False,
+                verify_certificate=True,
                 share_type=dell_constants.SupportAssistShareType.HTTPS,
                 ip_address='192.0.2.1', share_name='export/tsr',
                 port=None, username=None, password=None)
         self.manager.lifecycle_service.\
             support_assist_accept_eula.assert_not_called()
+        self.assertEqual([], self.manager.idrac_card_service.mock_calls)
+        self.assertEqual(1, self.execute.call_count)
+
+    def test_collect_verification_opt_out(self):
+        self.manager.lifecycle_service.support_assist_collect.\
+            return_value.task_monitor_uri = self.uri
+        self.vendor.validate(self.task, 'support_assist_collect',
+                             verify_certificate=False)
+        self.vendor.support_assist_collect(self.task, verify_certificate=False)
+        call = self.manager.lifecycle_service.support_assist_collect.call_args
+        self.assertIs(False, call.kwargs['verify_certificate'])
 
     def test_collect_absolute_task_monitor(self):
         self.manager.lifecycle_service.support_assist_collect.\
@@ -119,6 +143,8 @@ class DracSupportAssistTestCase(base.TestCase):
                 ('http://192.0.2.1/supportassist/{node_uuid}/',
                  'supportassist/' + self.task.node.uuid + '/'),
                 ('https://192.0.2.1:8443/supportassist/{node_uuid}/',
+                 'supportassist/' + self.task.node.uuid + '/'),
+                ('https://diagnostics.example.com/supportassist/{node_uuid}/',
                  'supportassist/' + self.task.node.uuid + '/')):
             with self.subTest(url=url):
                 self.config(support_assist_share_url=url, group='drac')
@@ -153,6 +179,9 @@ class DracSupportAssistTestCase(base.TestCase):
             ('support_assist_collect', {'data_types': [{}]}),
             ('support_assist_collect', {'data_types': ['invalid']}),
             ('support_assist_collect', {'filter_data': 'No'}),
+            ('support_assist_collect', {'verify_certificate': 'false'}),
+            ('support_assist_collect', {'verify_certificate': None}),
+            ('support_assist_collect', {'verify_certificate': 0}),
             ('support_assist_collect', {'share_url': 'nfs://other/share'}),
             ('support_assist_get_eula_status', {'unexpected': True}),
             ('get_job_status', {}),

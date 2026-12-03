@@ -69,6 +69,20 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
             cert_file.write(contents)
         return path
 
+    @mock.patch.object(drac_mgmt.client_trust, 'add_certificate',
+                       autospec=True)
+    @mock.patch.object(drac_utils, 'execute_oem_manager_method', autospec=True)
+    def test_add_client_trust_certificate(self, execute, add):
+        task = mock.Mock()
+        self.management.add_client_trust_certificate(task, 'supplied-pem')
+        execute.assert_called_once_with(
+            task, 'add outbound HTTPS trust certificate', mock.ANY)
+        manager = mock.Mock()
+        execute.call_args.args[2](manager)
+        add.assert_called_once_with(manager.idrac_card_service, 'supplied-pem',
+                                    task.node.uuid)
+        self.assertEqual([], task.mock_calls)
+
     @mock.patch.object(drac_utils, 'redfish_utils', autospec=True)
     def test_clear_job_queue(self, mock_redfish_utils):
         mock_system = mock_redfish_utils.get_system.return_value

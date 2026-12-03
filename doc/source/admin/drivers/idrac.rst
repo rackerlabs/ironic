@@ -551,6 +551,62 @@ with the node UUID; inspection data is not required. The destination must suppor
 the configured directory layout. URLs without the placeholder are used as
 configured. iDRAC retains its original archive filenames.
 
+For HTTPS uploads, configure a hostname or IP address URL, for example
+``https://diagnostics.example.com/supportassist/{node_uuid}/`` or
+``https://192.0.2.10/supportassist/{node_uuid}/``. The destination certificate
+must match the hostname or contain the IP address as an IP subject alternative
+name. The destination must be trusted by iDRAC's existing outbound HTTPS
+trust configuration. Certificate verification defaults to enabled for HTTPS
+uploads. To explicitly disable it, pass ``verify_certificate=false`` to
+``support_assist_collect``.
+Collection leaves the configured trust certificates unchanged. With verification
+enabled, an untrusted destination causes the collection or upload to fail.
+Inspect the returned job status for upload errors.
+
+To provision destination trust, use the explicit ``management`` clean or service
+step ``add_client_trust_certificate`` with a ``certificate`` argument containing
+PEM public trust certificates. The step retains every existing
+``ClientTrustCertificate`` entry, adds missing entries, and verifies the exported
+bundle. Repeating the step with an installed certificate performs no import.
+If an update fails, the step attempts to restore and verify the original
+populated bundle; a restoration failure requires operator recovery. Before
+importing, the conductor logs the original bundle and its SHA-256
+fingerprints at ``INFO`` level. Recovery errors include both failures and
+identify the original bundle to restore from the conductor log. Firmware
+must support exporting and retaining multiple PEM certificates. Keep a
+recoverable copy of existing trust before provisioning a previously untested
+firmware version. Changes made outside Ironic, such as through the iDRAC
+UI, between export and import are not protected by the Ironic node lock.
+
+Obtain the destination's root CA certificate from the CA's authenticated
+distribution source. The destination server must present the intermediate
+certificates needed to build a chain to that root. Create a service steps file
+from the approved CA certificate or CA bundle:
+
+.. code-block:: shell
+
+    jq -n --rawfile certificate destination-ca.pem \
+      '[{"interface":"management","step":"add_client_trust_certificate",
+         "args":{"certificate":$certificate}}]' > trust-steps.json
+    openstack baremetal node service --disable-ramdisk \
+      --service-steps trust-steps.json NODE
+
+Service steps require an active node. For a manageable node, use
+``openstack baremetal node clean --disable-ramdisk --clean-steps
+trust-steps.json NODE`` instead.
+
+The explicit step only manages ``ClientTrustCertificate``. It does not change
+other certificate types, client identities/private keys, or OIDC configuration.
+OIDC uses its own ``OpenIDConnectServer.N.HttpsCertificate`` setting; neither
+feature requires the other to be configured. Do not copy OIDC certificates into
+a destination trust bundle unless they are independently required there.
+
+CA trust allows destination leaf certificates to renew under the same trusted
+CA without updating iDRAC trust. Provision additional CA trust before changing
+to a chain that requires a different root. Preserve existing entries because
+other outbound HTTPS consumers may depend on them. Verify an upload on the
+installed iDRAC firmware. Collection does not retrieve or renew certificates.
+
 The node must use the ``idrac-redfish`` vendor interface. Callers need the
 existing node vendor-passthru API permissions, which default to the ``admin``
 role with system scope. Operators use their own authorized credentials. The
@@ -571,8 +627,9 @@ available methods are:
      - No arguments. Explicitly accepts the EULA and returns Dell's response.
    * - ``support_assist_collect``
      - POST
-     - Optional ``data_types`` (a JSON list, default ``["HWData"]``) and
-       ``filter_data`` (a JSON boolean, default ``false``).
+     - Optional ``data_types`` (a JSON list, default ``["HWData"]``),
+       ``filter_data`` (a JSON boolean, default ``false``), and
+       ``verify_certificate`` (a JSON boolean, default ``true``; HTTPS only).
        Returns a ``task_monitor`` URI immediately.
    * - ``get_job_status``
      - GET
