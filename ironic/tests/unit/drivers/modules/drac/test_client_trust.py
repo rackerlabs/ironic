@@ -18,6 +18,7 @@ import ssl
 from unittest import mock
 
 from oslotest import base
+import sushy
 
 from ironic.common import exception
 from ironic.drivers.modules.drac import client_trust
@@ -81,6 +82,43 @@ class ClientTrustTestCase(base.BaseTestCase):
     def setUp(self):
         super().setUp()
         self.card = mock.Mock()
+
+    def test_read_fingerprints(self):
+        self.card.export_client_trust_certificate.return_value = (
+            _CERT_1 + _CERT_0 + _CERT_1)
+        self.assertEqual(sorted([_sha256(_CERT_0), _sha256(_CERT_1)]),
+                         client_trust.get_fingerprints(self.card))
+        self.card.import_client_trust_certificate.assert_not_called()
+
+    def test_read_empty_trust(self):
+        self.card.export_client_trust_certificate.return_value = None
+        self.assertEqual([], client_trust.get_fingerprints(self.card))
+        self.card.import_client_trust_certificate.assert_not_called()
+
+    def test_read_malformed_trust_fails(self):
+        for bundle in ('', 'not PEM',
+                       '-----BEGIN CERTIFICATE-----\n'
+                       'bm90IGEgY2VydGlmaWNhdGU=\n'
+                       '-----END CERTIFICATE-----\n'):
+            with self.subTest(bundle=bundle):
+                self.card.export_client_trust_certificate.return_value = bundle
+                error = self.assertRaises(exception.RedfishError,
+                                          client_trust.get_fingerprints,
+                                          self.card)
+                self.assertIn('Cannot read malformed existing outbound trust:',
+                              str(error))
+                self.assertIsInstance(
+                    error.__cause__, (ValueError, ssl.SSLError))
+                self.assertIn(str(error.__cause__), str(error))
+                self.card.import_client_trust_certificate.assert_not_called()
+
+    def test_read_export_failure_is_not_empty_trust(self):
+        error = sushy.exceptions.SushyError('Export failed')
+        self.card.export_client_trust_certificate.side_effect = error
+        raised = self.assertRaises(sushy.exceptions.SushyError,
+                                   client_trust.get_fingerprints, self.card)
+        self.assertIs(error, raised)
+        self.card.import_client_trust_certificate.assert_not_called()
 
     def test_preserves_all_existing_and_deduplicates(self):
         existing = _CERT_0 + _CERT_1

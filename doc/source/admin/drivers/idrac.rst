@@ -563,6 +563,15 @@ Collection leaves the configured trust certificates unchanged. With verification
 enabled, an untrusted destination causes the collection or upload to fail.
 Inspect the returned job status for upload errors.
 
+To inspect installed outbound HTTPS trust without changing it, call the
+``get_client_trust_certificate_fingerprints`` vendor method with ``GET`` and no
+arguments. It returns ``{"fingerprints": ["..."]}``, containing sorted, unique,
+lowercase hexadecimal SHA-256 fingerprints of the DER-encoded certificates.
+A confirmed empty slot returns ``{"fingerprints": []}``. Export failures and
+malformed bundles raise errors rather than reporting empty trust; malformed
+bundle errors include the parsing reason. This method only reads installed
+certificates; it does not verify the upload destination or provision trust.
+
 To provision destination trust, use the explicit ``management`` clean or service
 step ``add_client_trust_certificate`` with a ``certificate`` argument containing
 PEM public trust certificates. The step retains every existing
@@ -619,6 +628,9 @@ available methods are:
    * - Method
      - HTTP
      - Arguments and response
+   * - ``get_client_trust_certificate_fingerprints``
+     - GET
+     - No arguments. Returns installed outbound HTTPS trust ``fingerprints``.
    * - ``support_assist_get_eula_status``
      - GET
      - No arguments. Returns ``accepted`` and original Dell ``details``.
