@@ -22,7 +22,9 @@ import sushy
 from ironic.common import exception
 from ironic.common.i18n import _
 from ironic.drivers import base
+from ironic.drivers.modules.drac import client_trust
 from ironic.drivers.modules.drac import support_assist
+from ironic.drivers.modules.drac import utils as drac_utils
 from ironic.drivers.modules.redfish import utils as redfish_utils
 from ironic.drivers.modules.redfish import vendor as redfish_vendor
 
@@ -32,6 +34,11 @@ class DracRedfishVendorPassthru(redfish_vendor.RedfishVendorPassthru):
 
     def validate(self, task, method, **kwargs):
         """Validate Dell inputs, preserving inherited methods."""
+        if method == 'get_client_trust_certificate_fingerprints':
+            if set(kwargs) - {'http_method'}:
+                raise exception.InvalidParameterValue(
+                    _('Trust fingerprint export accepts no arguments'))
+            return
         if method == 'get_job_status':
             unknown = set(kwargs) - {'task_monitor', 'http_method'}
             if unknown:
@@ -51,6 +58,16 @@ class DracRedfishVendorPassthru(redfish_vendor.RedfishVendorPassthru):
         if method in support_assist.METHOD_ARGUMENTS:
             return support_assist.validate(method, **kwargs)
         return super().validate(task, method, **kwargs)
+
+    @base.passthru(['GET'], async_call=False, require_exclusive_lock=False,
+                   description=_('Read outbound HTTPS trust fingerprints.'))
+    def get_client_trust_certificate_fingerprints(self, task, **kwargs):
+        """Return installed public certificate fingerprints without writes."""
+        fingerprints = drac_utils.execute_oem_manager_method(
+            task, 'read outbound HTTPS trust',
+            lambda manager: client_trust.get_fingerprints(
+                manager.idrac_card_service))
+        return {'fingerprints': fingerprints}
 
     @base.passthru(['GET'], async_call=False, require_exclusive_lock=False,
                    description=_('Get SupportAssist EULA acceptance status.'))

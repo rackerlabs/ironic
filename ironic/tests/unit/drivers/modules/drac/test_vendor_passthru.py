@@ -44,6 +44,25 @@ class DracSupportAssistTestCase(base.TestCase):
         self.execute.side_effect = lambda task, name, fn: fn(self.manager)
         self.task.node.uuid = '12345678-1234-4234-8234-123456789abc'
 
+    def test_read_trust(self):
+        card = self.manager.idrac_card_service
+        card.export_client_trust_certificate.return_value = None
+        self.assertEqual({'fingerprints': []},
+                         self.vendor.get_client_trust_certificate_fingerprints(
+                             self.task))
+        card.import_client_trust_certificate.assert_not_called()
+
+    def test_validate_read_trust(self):
+        self.vendor.validate(
+            self.task, 'get_client_trust_certificate_fingerprints',
+            http_method='GET')
+
+    def test_validate_read_trust_rejects_arguments(self):
+        self.assertRaises(
+            exception.InvalidParameterValue, self.vendor.validate,
+            self.task, 'get_client_trust_certificate_fingerprints',
+            certificate='unexpected')
+
     def test_eula_status(self):
         for code, accepted in [('SRV074', True), ('SRV104', False)]:
             with self.subTest(code=code):
@@ -371,6 +390,10 @@ class DracSupportAssistTestCase(base.TestCase):
         for name in ('support_assist_get_eula_status',
                      'support_assist_accept_eula',
                      'support_assist_collect',
-                     'get_job_status'):
+                     'get_job_status',
+                     'get_client_trust_certificate_fingerprints'):
             self.assertFalse(routes[name]['async'])
+        trust_route = routes['get_client_trust_certificate_fingerprints']
+        self.assertEqual(['GET'], trust_route['http_methods'])
+        self.assertFalse(trust_route['require_exclusive_lock'])
         self.assertTrue(self.vendor.supported)

@@ -51,6 +51,20 @@ def _fingerprints(certificates):
                             for der in certificates))
 
 
+def get_fingerprints(card):
+    """Read outbound trust without importing or changing certificates."""
+    bundle = card.export_client_trust_certificate()
+    if bundle is None:
+        return []
+    try:
+        certificates = _certificates(bundle)
+    except (ValueError, ssl.SSLError) as exc:
+        raise exception.RedfishError(
+            error=_('Cannot read malformed existing outbound trust: '
+                    '%(error)s') % {'error': exc}) from exc
+    return sorted(hashlib.sha256(der).hexdigest() for der in certificates)
+
+
 def _readback_matches(card, expected):
     """Check that outbound trust contains exactly the expected certificates."""
     applied = _certificates(card.export_client_trust_certificate())
