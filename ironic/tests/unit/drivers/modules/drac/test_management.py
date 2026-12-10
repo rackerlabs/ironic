@@ -20,8 +20,10 @@
 Test class for DRAC management interface
 """
 
+import hashlib
 import json
 import os
+import ssl
 import tempfile
 from unittest import mock
 
@@ -41,9 +43,8 @@ from ironic.tests.unit.objects import utils as obj_utils
 INFO_DICT = test_utils.INFO_DICT
 
 
-_OIDC_CERTIFICATE = ('-----BEGIN CERTIFICATE-----\n'
-                     'certificate-data\n'
-                     '-----END CERTIFICATE-----')
+_OIDC_CERTIFICATE = ssl.DER_cert_to_PEM_cert(b'certificate-data')
+_OIDC_FINGERPRINT = hashlib.sha256(b'certificate-data').hexdigest()
 
 
 class DracRedfishManagementTestCase(test_utils.BaseDracTest):
@@ -341,7 +342,10 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
         }, target='System')
         mock_get_attrs.assert_called_once_with(mock.ANY, target='System')
         self.assertEqual({'provider_index': 1, 'previous_sequence': '3',
-                          'deadline': 1600.0},
+                          'deadline': 1600.0,
+                          'discovery_url': 'https://idp/.well-known/'
+                                           'openid-configuration',
+                          'certificate_sha256': _OIDC_FINGERPRINT},
                          info['oidc_registration'])
         return result, info
 
@@ -397,7 +401,10 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
         }, target='System')
         self.assertEqual(states.SERVICEWAIT, result)
         self.assertEqual({'provider_index': 1, 'previous_sequence': None,
-                          'deadline': 1600.0},
+                          'deadline': 1600.0,
+                          'discovery_url': 'https://idp/.well-known/'
+                                           'openid-configuration',
+                          'certificate_sha256': _OIDC_FINGERPRINT},
                          info['oidc_registration'])
 
     @mock.patch.object(drac_mgmt.time, 'time', autospec=True,
@@ -494,6 +501,102 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
                 https_certificate=_OIDC_CERTIFICATE)
         self.assertFalse(mock_set_attrs.called)
 
+    def test__certificate_fingerprint(self):
+        der = b'der-bytes'
+        pem = ssl.DER_cert_to_PEM_cert(der)
+        self.assertEqual(hashlib.sha256(der).hexdigest(),
+                         drac_mgmt._certificate_fingerprint(pem))
+        self.assertRaises(exception.InvalidParameterValue,
+                          drac_mgmt._certificate_fingerprint, 'junk')
+
+    def _register(self, **kwargs):
+        pem = ssl.DER_cert_to_PEM_cert(b'sent')
+        self.node.provision_state = states.CLEANING
+        self.node.clean_step = {'interface': 'management',
+                                'step': 'set_oidc_config'}
+        self.node.save()
+        with mock.patch.object(drac_mgmt.drac_utils, 'set_dell_attributes',
+                               autospec=True), \
+                mock.patch.object(drac_mgmt.drac_utils,
+                                  'get_dell_attributes', autospec=True,
+                                  return_value={}):
+            with task_manager.acquire(self.context, self.node.uuid,
+                                      shared=False) as task:
+                task.driver.management.set_oidc_config(
+                    task, discovery_url='https://dex/x',
+                    initial_access_token='t', https_certificate=pem,
+                    provider_index=9, **kwargs)
+                return task.node.driver_internal_info
+
+    def test_set_oidc_config_pending_fingerprint_not_published(self):
+        info = self._register()
+        self.assertEqual(hashlib.sha256(b'sent').hexdigest(),
+                         info['oidc_registration']['certificate_sha256'])
+        self.assertEqual('https://dex/x',
+                         info['oidc_registration']['discovery_url'])
+        self.assertNotIn('oidc_sso_record', info)
+
+    def test_set_oidc_config_records_overridden_certificate_and_url(self):
+        info = self._register(extra_attributes={
+            'OpenIDConnectServer.9.HttpsCertificate':
+                ssl.DER_cert_to_PEM_cert(b'override'),
+            'OpenIDConnectServer.9.DiscoveryURL': 'https://other/dex'})
+        self.assertEqual(hashlib.sha256(b'override').hexdigest(),
+                         info['oidc_registration']['certificate_sha256'])
+        self.assertEqual('https://other/dex',
+                         info['oidc_registration']['discovery_url'])
+
+    def test_set_oidc_config_invalidates_only_target_slot_record(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                self.node.set_driver_internal_info(
+                    'oidc_sso_record', {'9': {'old': 'record'},
+                                        '2': {'other': 'record'}})
+                self.node.save()
+                info = self._register(enable_oidc=enabled)
+                self.assertEqual({'2': {'other': 'record'}},
+                                 info['oidc_sso_record'])
+
+    @mock.patch.object(manager_utils, 'notify_conductor_resume_clean',
+                       autospec=True)
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    def test__check_oidc_registration_publishes_record(
+            self, mock_get, mock_resume):
+        self._setup_oidc_wait()
+        info = self.node.driver_internal_info['oidc_registration']
+        self.node.set_driver_internal_info(
+            'oidc_sso_record', {'2': {'other': 'record'}})
+        info.update({'certificate_sha256': 'abc',
+                     'discovery_url': 'https://dex/x'})
+        self.node.set_driver_internal_info('oidc_registration', info)
+        self.node.save()
+        mock_get.return_value = self._oidc_status(
+            **{'Action': 'register', 'HTTP Status': '201',
+               'Request Status': 'Success', 'Sequence': '3'})
+        info = self._check_oidc()
+        self.assertEqual(
+            {'2': {'other': 'record'},
+             '9': {'certificate_sha256': 'abc',
+                   'discovery_url': 'https://dex/x'}},
+            info['oidc_sso_record'])
+
+    @mock.patch.object(manager_utils, 'cleaning_error_handler',
+                       autospec=True)
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    def test__check_oidc_registration_failure_publishes_nothing(
+            self, mock_get, mock_error):
+        self._setup_oidc_wait()
+        info = self.node.driver_internal_info['oidc_registration']
+        info['certificate_sha256'] = 'abc'
+        self.node.set_driver_internal_info('oidc_registration', info)
+        self.node.save()
+        mock_get.return_value = self._oidc_status(
+            **{'Action': 'register', 'HTTP Status': '401',
+               'HTTP Error': 'no', 'Request Status': 'Failed',
+               'Sequence': '3'})
+        info = self._check_oidc()
+        self.assertNotIn('oidc_sso_record', info)
+
     @mock.patch.object(drac_mgmt.drac_utils, 'set_dell_attributes',
                        autospec=True)
     def test_set_oidc_config_index_and_disable(self, mock_set_attrs):
@@ -549,6 +652,8 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
             self.node.service_step = step
         self.node.set_driver_internal_info('oidc_registration', {
             'provider_index': 9, 'previous_sequence': previous_sequence,
+            'certificate_sha256': _OIDC_FINGERPRINT,
+            'discovery_url': 'https://dex/x',
             'deadline': deadline})
         self.node.save()
 
@@ -631,6 +736,7 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
                'Request Status': 'Success', 'Sequence': '3'})
         info = self._check_oidc(now=2000.0)
         self.assertNotIn('oidc_registration', info)
+        self.assertNotIn('oidc_sso_record', info)
         mock_error.assert_called_once_with(mock.ANY, mock.ANY, mock.ANY)
         self.assertIn('timed out', mock_error.call_args[0][2])
 
@@ -681,6 +787,7 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
         task.upgrade_lock.assert_called_once_with()
         self.node.refresh()
         self.assertNotIn('oidc_registration', self.node.driver_internal_info)
+        self.assertNotIn('oidc_sso_record', self.node.driver_internal_info)
         filters = mock_manager.iter_nodes.call_args[1]['filters']
         self.assertEqual({states.CLEANFAIL, states.SERVICEFAIL},
                          filters['provision_state_in'])

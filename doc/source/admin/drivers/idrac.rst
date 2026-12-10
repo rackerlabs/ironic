@@ -247,6 +247,12 @@ without a reboot. They can be run individually or bundled into a runbook:
   ``[drac]oidc_https_certificate_file`` is unset (the default) or empty, no
   certificate is sent to the iDRAC.
 
+Use the discovery host's issuing CA certificate as ``https_certificate`` (or
+in ``[drac]oidc_https_certificate_file``), rather than its rotating leaf
+certificate. Leaf renewal under the same issuing CA then requires no iDRAC
+reconfiguration. An issuing CA change still requires updating the provider.
+An existing provider can be configured directly without first clearing it.
+
 Every step also accepts an ``extra_attributes`` argument -- a dictionary of
 raw Dell OEM attribute name/value pairs merged into the PATCH -- so that
 attribute names that differ between iDRAC firmware versions can be supplied
@@ -277,7 +283,13 @@ that configures OIDC must run the steps in this order:
    ``[drac]query_oidc_registration_status_interval`` seconds. The step
    succeeds once iDRAC reports a successful registration response with HTTP
    status 201, and fails if iDRAC reports a failure or
-   ``registration_timeout`` expires.
+   ``registration_timeout`` expires. After successful registration, the driver
+   records the SHA-256 fingerprint of the certificate sent and the discovery
+   URL in ``driver_internal_info['oidc_sso_record']``, keyed by provider slot.
+   Reconfiguring or disabling that slot removes its previous record. A failed
+   or aborted registration does not publish a success record. This records
+   what the driver registered; it does not verify browser login or detect an
+   iDRAC factory reset.
 
 .. warning::
    Do not put ``initial_access_token`` in a runbook. Runbooks and node step

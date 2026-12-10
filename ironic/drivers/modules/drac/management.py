@@ -20,8 +20,11 @@
 DRAC management interface
 """
 
+import hashlib
 import json
+import re
 import secrets
+import ssl
 import time
 
 from oslo_log import log as logging
@@ -96,6 +99,11 @@ _MAX_OIDC_PROVIDERS = 16
 # driver_internal_info key holding the state of an in-progress OIDC
 # registration that the periodic task polls.
 _OIDC_REGISTRATION_INFO = 'oidc_registration'
+# driver_internal_info key mapping a provider slot to the last successfully
+# registered certificate fingerprint and discovery URL.
+_OIDC_SSO_RECORD = 'oidc_sso_record'
+_PEM_CERTIFICATE = re.compile(
+    r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', re.DOTALL)
 
 # iDRAC9 holds the factory root administrator account in slot 2, so this step
 # must never program slots 1 or 2. Usable monitoring slots are 3-16.
@@ -224,7 +232,8 @@ _SET_OIDC_ARGSINFO = {
     },
     'https_certificate': {
         'description': (
-            'The PEM-encoded CA certificate used to validate the provider. '
+            'The PEM-encoded issuing CA certificate used to validate '
+            'the provider. '
             'If omitted, the contents of the file named by '
             '[drac]oidc_https_certificate_file are used, if set.'),
         'required': False,
@@ -385,6 +394,22 @@ def _read_oidc_https_certificate_file():
         raise exception.InvalidParameterValue(
             _('Unable to read [drac]oidc_https_certificate_file '
               '%(path)s: %(error)s') % {'path': path, 'error': exc})
+
+
+def _certificate_fingerprint(pem):
+    """Return the SHA-256 hex digest of the first PEM certificate's DER.
+
+    :raises: InvalidParameterValue if no certificate can be decoded.
+    """
+    match = _PEM_CERTIFICATE.search(pem or '')
+    try:
+        if match is None:
+            raise ValueError('no PEM certificate found')
+        der = ssl.PEM_cert_to_DER_cert(match.group(0))
+    except ValueError as exc:
+        raise exception.InvalidParameterValue(
+            _('Unable to decode PEM certificate: %(error)s') % {'error': exc})
+    return hashlib.sha256(der).hexdigest()
 
 
 def _merge_extra_attributes(attributes, extra_attributes):
@@ -684,8 +709,8 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         :param discovery_url: the provider discovery URL.
         :param initial_access_token: initial access token for dynamic client
             registration.
-        :param https_certificate: PEM-encoded CA certificate used to validate
-            the provider.
+        :param https_certificate: PEM-encoded issuing CA certificate used
+            to validate the provider.
         :param name: a display name for the provider entry.
         :param enable_oidc: whether to enable the provider. Default True.
         :param provider_index: which OpenIDConnectServer slot to program
@@ -749,6 +774,13 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
                 attributes[prefix + 'HttpsCertificate'] = https_certificate
         _merge_extra_attributes(attributes, extra_attributes)
 
+        # Track the values actually sent, including extra_attributes overrides.
+        fingerprint = None
+        certificate = attributes.get(prefix + 'HttpsCertificate')
+        if enable_oidc and certificate:
+            fingerprint = _certificate_fingerprint(certificate)
+        discovery_url = attributes.get(prefix + 'DiscoveryURL')
+
         previous_status = {}
         if enable_oidc:
             current = drac_utils.get_dell_attributes(task, target='System')
@@ -756,6 +788,13 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
                 current.get(status_attribute))
 
         drac_utils.set_dell_attributes(task, attributes, target='System')
+
+        # The slot no longer holds what the last registration recorded.
+        record = dict(task.node.driver_internal_info.get(_OIDC_SSO_RECORD)
+                      or {})
+        if record.pop(str(provider_index), None) is not None:
+            task.node.set_driver_internal_info(_OIDC_SSO_RECORD, record)
+            task.node.save()
 
         if not enable_oidc:
             LOG.info('Disabled OIDC provider %(index)d for node %(node)s',
@@ -767,12 +806,16 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
             'provider_index': provider_index,
             'previous_sequence': previous_status.get('Sequence'),
             'deadline': time.time() + registration_timeout,
+            'discovery_url': discovery_url,
+            'certificate_sha256': fingerprint,
         })
         deploy_utils.set_async_step_flags(node, skip_current_step=True,
                                           polling=True)
-        LOG.info('Configured OIDC provider %(index)d for node %(node)s; '
-                 'waiting for iDRAC to register with the provider',
-                 {'index': provider_index, 'node': node.uuid})
+        LOG.info('Configured OIDC provider %(index)d for node %(node)s with '
+                 'certificate sha256 %(fingerprint)s; waiting for iDRAC to '
+                 'register with the provider',
+                 {'index': provider_index, 'node': node.uuid,
+                  'fingerprint': fingerprint})
         return deploy_utils.get_async_step_return_state(node)
 
     @METRICS.timer('DracRedfishManagement._query_oidc_registration_status')
@@ -857,6 +900,14 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         task.upgrade_lock()
         node = task.node
         node.del_driver_internal_info(_OIDC_REGISTRATION_INFO)
+        if result == 'success' and info.get('certificate_sha256'):
+            record = dict(node.driver_internal_info.get(_OIDC_SSO_RECORD)
+                          or {})
+            record[str(provider_index)] = {
+                'certificate_sha256': info['certificate_sha256'],
+                'discovery_url': info.get('discovery_url'),
+            }
+            node.set_driver_internal_info(_OIDC_SSO_RECORD, record)
         node.save()
         if result == 'success':
             LOG.info('iDRAC registered OIDC provider %(index)d for node '
