@@ -73,6 +73,16 @@ opts = [
                       'time the step runs, so it can be changed without '
                       'restarting the conductor. If unset, no certificate '
                       'is sent to the iDRAC.')),
+    cfg.StrOpt('tenant_username_file',
+               help=_('Path to a UTF-8 file containing the iDRAC tenant '
+                      'account username. Required by configure_tenant_user. '
+                      'The file is read on every invocation without '
+                      'interpolation or whitespace removal.')),
+    cfg.StrOpt('tenant_password_file',
+               help=_('Path to a UTF-8 file containing the iDRAC tenant '
+                      'account password. Required by configure_tenant_user. '
+                      'The file is read on every invocation without '
+                      'interpolation or whitespace removal.')),
     cfg.StrOpt('snmpv3_username',
                help=_('Default iDRAC local username for the SNMPv3 account '
                       'created by the idrac-redfish configure_snmpv3_user '

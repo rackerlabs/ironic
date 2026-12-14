@@ -21,10 +21,12 @@ DRAC management interface
 """
 
 import json
+import re
 import secrets
 import time
 
 from oslo_log import log as logging
+import sushy
 
 from ironic.common import boot_devices
 from ironic.common import exception
@@ -109,6 +111,169 @@ _SNMPV3_PRIVACY_PROTOCOLS = ('AES', 'DES', 'None', 'AES-256')
 # handoff: {'username', 'auth_protocol', 'privacy_protocol'}. node.extra is
 # operator-writable, so consumers must treat it as a hint, not a secret store.
 NODE_EXTRA_KEY = 'snmpv3'
+
+# iDRAC9 per-user privilege bits (iDRAC.Users.Privilege). ConfigureSelf has
+# no independently configurable bit in this interface.
+_IDRAC9_PRIVILEGES = {
+    'Login': 0x001,
+    'ConfigureManager': 0x002,
+    'ConfigureUsers': 0x004,
+    'ConfigureComponents': 0x010,
+    'ConfigureSelf': 0,
+}
+_IDRAC9_OEM_PRIVILEGES = {
+    'ClearLogs': 0x008,
+    'AccessVirtualConsole': 0x020,
+    'AccessVirtualMedia': 0x040,
+    'TestAlerts': 0x080,
+    'ExecuteDebugCommands': 0x100,
+}
+
+
+def _validate_user_slot(slot):
+    if (not isinstance(slot, int)
+            or isinstance(slot, bool)
+            or not _MIN_IDRAC_USER_SLOT <= slot <= _MAX_IDRAC_USER_SLOT):
+        raise exception.InvalidParameterValue(
+            _('slot must be an integer from %(min)d to %(max)d')
+            % {'min': _MIN_IDRAC_USER_SLOT, 'max': _MAX_IDRAC_USER_SLOT})
+
+
+def _read_tenant_credential(option):
+    """Read a tenant credential literally on every invocation."""
+    path = getattr(CONF.drac, option)
+    if not path:
+        raise exception.InvalidParameterValue(
+            _('[drac]%s is required for configure_tenant_user') % option)
+    try:
+        with open(path, encoding='utf-8', newline='') as credential_file:
+            credential = credential_file.read()
+    except OSError as exc:
+        raise exception.InvalidParameterValue(
+            _('Unable to read [drac]%(option)s: %(error)s')
+            % {'option': option, 'error': exc.strerror}) from None
+    except UnicodeDecodeError:
+        raise exception.InvalidParameterValue(
+            _('[drac]%s does not contain valid UTF-8') % option) from None
+    if not credential:
+        raise exception.InvalidParameterValue(
+            _('[drac]%s must not be empty') % option)
+    return credential
+
+
+def _validate_tenant_args(role_name, privileges, oem_privileges):
+    """Validate the tenant runbook arguments without reading credentials.
+
+    :raises: InvalidParameterValue
+    """
+    if (not isinstance(role_name, str)
+            or not re.fullmatch(r'[A-Za-z0-9_-]+', role_name)):
+        raise exception.InvalidParameterValue(
+            _('role_name must contain only ASCII letters, digits, '
+              'underscores or hyphens'))
+    for name, values in (('privileges', privileges),
+                         ('oem_privileges', oem_privileges)):
+        if (not isinstance(values, list)
+                or any(not isinstance(value, str) for value in values)):
+            raise exception.InvalidParameterValue(
+                _('%s must be a list of privilege names') % name)
+    if not privileges:
+        raise exception.InvalidParameterValue(
+            _('privileges must not be empty'))
+
+
+def _select_tenant_slot(current, username):
+    """Reuse a tenant account or choose the first empty slot from 6-16."""
+    for slot in range(6, _MAX_IDRAC_USER_SLOT + 1):
+        if _same_attribute(username, current.get('Users.%d.UserName' % slot)):
+            return slot
+    for slot in range(6, _MAX_IDRAC_USER_SLOT + 1):
+        if current.get('Users.%d.UserName' % slot) == '':
+            return slot
+    raise exception.InvalidParameterValue(
+        _('No free tenant user slot available in slots 6-16'))
+
+
+def _tenant_base_attributes(prefix):
+    """Attributes that lock the tenant account to interactive/Redfish use."""
+    return {
+        prefix + 'Enable': 'Enabled',
+        prefix + 'IpmiLanPrivilege': 'No Access',
+        prefix + 'IpmiSerialPrivilege': 'No Access',
+        prefix + 'SolEnable': 'Disabled',
+        prefix + 'ProtocolEnable': 'Disabled',
+        prefix + 'EnableSNMPv3Passphrase': 'Disabled',
+    }
+
+
+def _same_attribute(expected, actual):
+    """Compare a BMC attribute tolerating int/str and case differences."""
+    if isinstance(expected, int) and isinstance(actual, str):
+        try:
+            return int(actual, 0) == expected
+        except ValueError:
+            return False
+    if isinstance(expected, str) and isinstance(actual, str):
+        return expected.lower() == actual.lower()
+    return expected == actual
+
+
+def _configure_user(task, slot, username, password, attributes):
+    """Set credentials before applying dependent iDRAC account attributes."""
+    prefix = 'Users.%d.' % slot
+    drac_utils.set_dell_attributes(task, {
+        prefix + 'UserName': username,
+        prefix + 'Password': password,
+    }, target='iDRAC')
+    drac_utils.set_dell_attributes(task, attributes, target='iDRAC')
+
+
+def _configure_tenant_role(task, role_name, privileges, oem_privileges):
+    """Create or update the iDRAC10 tenant role with explicit permissions."""
+    system = redfish_utils.get_system(task.node)
+    conn = system._conn
+    try:
+        service_uri = system.root.json['AccountService']['@odata.id']
+        service = conn.get(service_uri).json()
+        roles_uri = service['Roles']['@odata.id']
+        roles = conn.get(roles_uri).json()['Members']
+        role_uri = next((member['@odata.id'] for member in roles
+                         if member['@odata.id'].rstrip('/').rsplit('/', 1)[-1]
+                         == role_name), None)
+        settings = {'AssignedPrivileges': privileges,
+                    'OemPrivileges': oem_privileges}
+        if role_uri:
+            if conn.get(role_uri).json()['IsPredefined']:
+                raise exception.InvalidParameterValue(
+                    _('role_name %s is a built-in BMC role and cannot be '
+                      'modified') % role_name)
+            conn.patch(role_uri, data=settings)
+        else:
+            conn.post(roles_uri, data={'RoleId': role_name, **settings})
+            role_uri = roles_uri.rstrip('/') + '/' + role_name
+        applied = conn.get(role_uri).json()
+        if any(set(applied.get(key, [])) != set(value)
+               for key, value in settings.items()):
+            raise exception.RedfishError(
+                error=_('Tenant role permissions do not match readback'))
+    except (sushy.exceptions.SushyError, KeyError, ValueError) as exc:
+        raise exception.RedfishError(
+            error=_('Failed to configure tenant role for node %(node)s: '
+                    '%(error)s') % {'node': task.node.uuid,
+                                    'error': str(exc)}) from None
+
+
+def _idrac9_user_privilege(privileges, oem_privileges):
+    """Translate explicit role privileges to the iDRAC9 per-user bitmask."""
+    privilege = 0
+    for names, bits in ((privileges, _IDRAC9_PRIVILEGES),
+                        (oem_privileges, _IDRAC9_OEM_PRIVILEGES)):
+        for name in names:
+            if name not in bits:
+                raise exception.InvalidParameterValue(
+                    _('Unsupported iDRAC9 privilege: %s') % name)
+            privilege |= bits[name]
+    return privilege
 
 
 def _set_snmpv3_extra(task, value):
@@ -301,6 +466,26 @@ _CONFIGURE_SNMPV3_USER_ARGSINFO = {
             'merged into the PATCH. Users.* attributes are prohibited; '
             'account settings and secrets are managed by this step.'),
         'required': False,
+    },
+}
+
+_CONFIGURE_TENANT_USER_ARGSINFO = {
+    'role_name': {
+        'description': 'Name of the custom iDRAC10 role to create or update. '
+                       'Required but not used on iDRAC9, which applies '
+                       'privileges directly to the user.',
+        'required': True,
+    },
+    'privileges': {
+        'description': 'List of Redfish privileges. Replaces role privileges '
+                       'on iDRAC10 or per-user privileges on iDRAC9.',
+        'required': True,
+    },
+    'oem_privileges': {
+        'description': 'List of Dell OEM privileges. Replaces role OEM '
+                       'privileges on iDRAC10 or per-user OEM privileges '
+                       'on iDRAC9.',
+        'required': True,
     },
 }
 
@@ -928,12 +1113,7 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         :raises: RedfishError on an error talking to the BMC.
         """
         # --- validate slot ---
-        if (not isinstance(slot, int)
-                or isinstance(slot, bool)
-                or not _MIN_IDRAC_USER_SLOT <= slot <= _MAX_IDRAC_USER_SLOT):
-            raise exception.InvalidParameterValue(
-                _('slot must be an integer from %(min)d to %(max)d')
-                % {'min': _MIN_IDRAC_USER_SLOT, 'max': _MAX_IDRAC_USER_SLOT})
+        _validate_user_slot(slot)
 
         # --- validate protocol choices ---
         if auth_protocol not in _SNMPV3_AUTH_PROTOCOLS:
@@ -1007,13 +1187,8 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
 
         # A failed reconfiguration must not leave an older protocol handoff.
         _set_snmpv3_extra(task, None)
-        # UserName and Password must exist before dependent account
-        # attributes can be changed, including when provisioning an empty slot.
-        drac_utils.set_dell_attributes(task, {
-            prefix + 'UserName': username,
-            prefix + 'Password': _generate_login_password(),
-        }, target='iDRAC')
-        drac_utils.set_dell_attributes(task, attributes, target='iDRAC')
+        _configure_user(task, slot, username, _generate_login_password(),
+                        attributes)
         # Enable separate passphrases only after both have been configured.
         drac_utils.set_dell_attributes(task, {
             prefix + 'EnableSNMPv3Passphrase': 'Enabled',
@@ -1039,3 +1214,59 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
                  'for node %(node)s',
                  {'slot': slot, 'username': username,
                   'node': task.node.uuid})
+
+    @METRICS.timer('DracRedfishManagement.configure_tenant_user')
+    @base.clean_step(priority=0, abortable=False,
+                     argsinfo=_CONFIGURE_TENANT_USER_ARGSINFO,
+                     requires_ramdisk=False)
+    @base.service_step(priority=0, abortable=False,
+                       argsinfo=_CONFIGURE_TENANT_USER_ARGSINFO,
+                       requires_ramdisk=False)
+    def configure_tenant_user(self, task, role_name, privileges,
+                              oem_privileges):
+        """Configure a tenant account on iDRAC9 or iDRAC10.
+
+        Credentials are read directly from [drac]tenant_username_file and
+        [drac]tenant_password_file on each invocation. Repeating the step
+        reapplies those credentials and replaces the role's permissions on
+        iDRAC10 or the user's privilege bitmask on iDRAC9. IPMI, SOL and
+        SNMP access are disabled for this interactive and Redfish account.
+        Reuses the username in slots 6-16 or selects the first empty slot.
+        Slots 1-5 are never modified; a full tenant range fails before writes.
+
+        :param task: a TaskManager instance containing the node to act on.
+        :param role_name: custom role name on iDRAC10; unused on iDRAC9.
+        :param privileges: list of standard Redfish role privileges.
+        :param oem_privileges: list of Dell OEM role privileges.
+        """
+        _validate_tenant_args(role_name, privileges, oem_privileges)
+        username = _read_tenant_credential('tenant_username_file')
+        if (len(username) > 16 or username != username.strip()
+                or not username.isprintable()):
+            raise exception.InvalidParameterValue(
+                _('Tenant username must contain 1-16 printable characters '
+                  'without leading or trailing whitespace'))
+        password = _read_tenant_credential('tenant_password_file')
+        current = drac_utils.get_dell_attributes(task, target='iDRAC')
+        slot = _select_tenant_slot(current, username)
+        prefix = 'Users.%d.' % slot
+        attributes = _tenant_base_attributes(prefix)
+        if prefix + 'Role' in current:
+            _configure_tenant_role(task, role_name, privileges, oem_privileges)
+            attributes[prefix + 'Role'] = role_name
+        elif prefix + 'Privilege' in current:
+            attributes[prefix + 'Privilege'] = _idrac9_user_privilege(
+                privileges, oem_privileges)
+        else:
+            raise exception.RedfishError(
+                error=_('Tenant account exposes neither Role nor Privilege '
+                        'in Dell attributes'))
+        _configure_user(task, slot, username, password, attributes)
+        applied = drac_utils.get_dell_attributes(task, target='iDRAC')
+        expected = {prefix + 'UserName': username, **attributes}
+        if any(not _same_attribute(value, applied.get(key))
+               for key, value in expected.items()):
+            raise exception.RedfishError(
+                error=_('Tenant account settings do not match readback'))
+        LOG.info('Configured tenant user slot %(slot)d for node %(node)s',
+                 {'slot': slot, 'node': task.node.uuid})

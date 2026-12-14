@@ -1,0 +1,12 @@
+---
+features:
+  - |
+    Adds the ``configure_tenant_user`` clean and service step to the
+    ``idrac-redfish`` management interface. It configures a tenant account on
+    iDRAC9 (per-user privilege bitmask) or iDRAC10 (custom role). Credentials
+    are read literally from separate UTF-8 files configured by
+    ``[drac]tenant_username_file`` and ``[drac]tenant_password_file`` on every
+    invocation. It reuses the requested username in slots 6-16 or chooses the
+    first empty slot in that range, failing before writes if none is available.
+    Slots 1-5 and accounts with other usernames are preserved. The step
+    refuses built-in BMC roles.

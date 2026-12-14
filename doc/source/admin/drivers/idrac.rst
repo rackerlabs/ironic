@@ -301,6 +301,84 @@ that configures OIDC must run the steps in this order:
    that an attribute is unknown, supply the correct name for your firmware
    through ``extra_attributes``.
 
+iDRAC9 and iDRAC10 tenant user
+------------------------------
+
+The ``idrac-redfish`` management interface provides the out-of-band clean
+and service step ``configure_tenant_user``. Its priority is zero, so it runs
+only when explicitly requested. Mount the username and password as separate
+UTF-8 files populated by a secret store and configure their paths:
+
+.. code-block:: ini
+
+   [drac]
+   tenant_username_file = /etc/ironic/tenant-user/username
+   tenant_password_file = /etc/ironic/tenant-user/password
+
+The files are read directly on every invocation, without interpolation or
+whitespace removal. Dollar signs and backslashes remain literal. Usernames
+must contain 1-16 printable characters without leading or trailing whitespace.
+Do not add a trailing newline to the password unless it is part of the password.
+Unset paths, empty files, unreadable files and invalid UTF-8 fail before any
+BMC writes.
+Credentials are not accepted as step arguments or saved in node state.
+Restart conductors after changing the configured paths. To rotate the password,
+update the mounted password file and rerun the step; no restart is needed for
+password content changes. The step reuses the requested username in slots
+6-16, or selects the first empty slot in that range. It fails before BMC
+writes if no tenant slot is available. Changing the username creates another
+account; the previous account remains until explicitly removed. A typical
+step is:
+
+.. code-block:: json
+
+   {
+     "interface": "management",
+     "step": "configure_tenant_user",
+     "args": {
+       "role_name": "Tenant",
+       "privileges": ["Login", "ConfigureSelf", "ConfigureComponents"],
+       "oem_privileges": ["AccessVirtualConsole", "AccessVirtualMedia",
+                          "ClearLogs", "ExecuteDebugCommands", "TestAlerts"]
+     }
+   }
+
+On iDRAC10, the required ``role_name`` argument selects the custom role to
+create or update; the example uses ``Tenant``. Role names may contain only
+ASCII letters, digits, underscores and hyphens. The ``privileges`` list must
+not be empty; ``oem_privileges`` may be empty. Every run replaces both
+privilege lists, including removal of privileges previously granted to the
+role. This also affects other accounts using that role on the same BMC.
+The role's permissions are read back before writing the account credentials.
+Existing roles marked ``IsPredefined`` by the BMC cannot be modified.
+
+The step is not atomic and does not roll back successful writes after a
+failure. On iDRAC10, if writing credentials or account settings fails after
+the role update, the role retains its new permissions, including for other
+accounts using it. On both generations, credentials may be updated even if
+the subsequent account settings write or readback fails. Inspect the BMC
+state after a failure; rerunning the step reapplies the requested settings.
+
+On iDRAC9, the same privilege lists are translated to the per-user
+``Users.<slot>.Privilege`` bitmask. No named role is created, and
+``role_name`` remains required but is unused. ``ConfigureSelf`` has no
+independently configurable bit in this interface; it does not add a bit
+or grant Configure Users. Other unrecognized privilege names are rejected
+before changing the account. Each run replaces the full bitmask for the
+selected user, including removal of previously granted privileges.
+
+The step chooses the named-role path when the account exposes
+``Users.<slot>.Role``, or the bitmask path when it exposes
+``Users.<slot>.Privilege``. It fails before writing if neither is present.
+Both paths verify the applied account settings through readback.
+The example omits ``ConfigureManager`` (Configure iDRAC) and
+``ConfigureUsers`` while retaining ``ConfigureComponents`` (Control and
+Configure System). On iDRAC9, its privilege bitmask is 505 (``0x1f9``).
+
+Slots 1-5 are never modified, including the SNMPv3 account in slot 5.
+IPMI, SOL and SNMP access are disabled for the tenant account. Node selection
+and removal of tenant accounts when ownership changes remain operator tasks.
+
 SNMPv3 monitoring user
 ----------------------
 
