@@ -25,10 +25,13 @@ import os
 import tempfile
 from unittest import mock
 
+import sushy
+
 import ironic.common.boot_devices
 from ironic.common import exception
 from ironic.common import snmpv3
 from ironic.common import states
+from ironic.common import tenant_user
 from ironic.conductor import task_manager
 from ironic.conductor import utils as manager_utils
 from ironic.drivers.modules.drac import management as drac_mgmt
@@ -708,6 +711,684 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
         self.assertEqual({states.CLEANWAIT, states.SERVICEWAIT},
                          filters['provision_state_in'])
 
+    def test_select_tenant_slot(self):
+        select = drac_mgmt._select_tenant_slot
+        self.assertEqual(9, select({'Users.6.UserName': '',
+                                   'Users.9.UserName': 'tenant'}, 'tenant'))
+        self.assertEqual(9, select({'Users.6.UserName': '',
+                                   'Users.9.UserName': 'Tenant'}, 'tenant'))
+        self.assertEqual(7, select({'Users.6.UserName': 'another-tenant',
+                                   'Users.7.UserName': ''}, 'tenant'))
+        self.assertEqual(16, select({'Users.16.UserName': ''}, 'tenant'))
+        for current in ({}, {'Users.5.UserName': ''},
+                        {'Users.2.UserName': 'tenant'},
+                        {'Users.%d.UserName' % slot: 'occupied'
+                         for slot in range(6, 17)}):
+            with self.subTest(current=current):
+                self.assertRaisesRegex(exception.InvalidParameterValue,
+                                       'No free tenant user slot',
+                                       select, current, 'tenant')
+
+    _TENANT_MASTER = 'tenant-master-$name-${literal}-0123456789abcdef'
+    _TENANT_PROJECT = '3f1c9a7d52e4b6801234567890abcdef'
+
+    def _tenant_credentials(self):
+        """Lease the node to the test project and configure its master key."""
+        path = os.path.join(self.certificate_dir, 'tenant-master')
+        with open(path, 'w', encoding='utf-8', newline='') as master_file:
+            master_file.write(self._TENANT_MASTER)
+        self.config(tenant_master_key_file=path, group='drac')
+        self.node.lessee = self._TENANT_PROJECT
+        self.node.save()
+        credentials = tenant_user.derive_credentials(self._TENANT_MASTER,
+                                                     self._TENANT_PROJECT)
+        self.tenant_username = credentials['username']
+        self.tenant_password = credentials['password']
+        return path
+
+    def test_derive_tenant_credentials(self):
+        self._tenant_credentials()
+        expected = tenant_user.derive_credentials(self._TENANT_MASTER,
+                                                  self._TENANT_PROJECT)
+        self.assertEqual(expected,
+                         drac_mgmt._derive_tenant_credentials(self.node))
+        # The owner is never used, even when it is set.
+        self.node.owner = '0123456789abcdef0123456789abcdef'
+        self.assertEqual(expected,
+                         drac_mgmt._derive_tenant_credentials(self.node))
+
+    def test_derive_tenant_credentials_invalid(self):
+        path = self._tenant_credentials()
+        # An owner alone, often the infrastructure project, is not enough.
+        self.node.lessee = None
+        self.node.owner = self._TENANT_PROJECT
+        self.assertRaisesRegex(exception.InvalidParameterValue,
+                               'no lessee project',
+                               drac_mgmt._derive_tenant_credentials,
+                               self.node)
+        self.node.lessee = 'not-a-project'
+        self.assertRaisesRegex(exception.InvalidParameterValue,
+                               'must be a UUID',
+                               drac_mgmt._derive_tenant_credentials,
+                               self.node)
+        self.node.lessee = self._TENANT_PROJECT
+        with open(path, 'w', encoding='utf-8') as master_file:
+            master_file.write('private-but-too-short')
+        exc = self.assertRaises(exception.InvalidParameterValue,
+                                drac_mgmt._derive_tenant_credentials,
+                                self.node)
+        self.assertNotIn('private', str(exc))
+        with open(path, 'wb') as master_file:
+            master_file.write(b'private\xffvalue')
+        exc = self.assertRaises(exception.InvalidParameterValue,
+                                drac_mgmt._derive_tenant_credentials,
+                                self.node)
+        self.assertIn('does not contain valid UTF-8', str(exc))
+        self.assertNotIn('private', str(exc))
+        for missing in (None, '/nonexistent/tenant-master'):
+            with self.subTest(path=missing):
+                self.config(tenant_master_key_file=missing, group='drac')
+                self.assertRaisesRegex(exception.InvalidParameterValue,
+                                       'tenant_master_key_file',
+                                       drac_mgmt._derive_tenant_credentials,
+                                       self.node)
+
+    def _tenant_conf(self, conn, existing=False, role_name='Tenant',
+                     is_predefined=False):
+        role_uri = '/redfish/v1/AccountService/Roles/' + role_name
+        responses = [
+            mock.Mock(**{'json.return_value': {
+                'Roles': {'@odata.id': '/redfish/v1/AccountService/Roles'}}}),
+            mock.Mock(**{'json.return_value': {'Members': [
+                {'@odata.id': role_uri}] if existing else []}}),
+            mock.Mock(**{'json.return_value': {
+                'AssignedPrivileges': ['Login', 'ConfigureComponents'],
+                'OemPrivileges': ['AccessVirtualConsole']}}),
+        ]
+        if existing:
+            responses.insert(2, mock.Mock(**{'json.return_value': {
+                'RoleId': role_name,
+                'IsPredefined': is_predefined}}))
+        conn.get.side_effect = responses
+        conn.post.return_value = mock.Mock(
+            headers={}, **{'json.side_effect': ValueError('no body')})
+        return role_uri
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_create_and_update(
+            self, get_system, set_attributes, get_attributes):
+        self._tenant_credentials()
+        system = get_system.return_value
+        system.root.json = {
+            'AccountService': {'@odata.id': '/redfish/v1/AccountService'}}
+        conn = system._conn
+        settings = {'AssignedPrivileges': ['Login', 'ConfigureComponents'],
+                    'OemPrivileges': ['AccessVirtualConsole']}
+        attributes = {
+            'Users.6.Enable': 'Enabled',
+            'Users.6.Role': 'Tenant',
+            'Users.6.IpmiLanPrivilege': 'No Access',
+            'Users.6.IpmiSerialPrivilege': 'No Access',
+            'Users.6.SolEnable': 'Disabled',
+            'Users.6.ProtocolEnable': 'Disabled',
+            'Users.6.EnableSNMPv3Passphrase': 'Disabled',
+        }
+        for existing, role_name in ((False, 'Tenant'), (True, 'CustomTenant')):
+            with self.subTest(existing=existing, role_name=role_name):
+                attributes['Users.6.Role'] = role_name
+                slot = 9 if existing else 6
+                selected = {key.replace('Users.6.', 'Users.%d.' % slot): value
+                            for key, value in attributes.items()}
+                get_attributes.return_value = {
+                    'Users.6.UserName': '',
+                    'Users.%d.UserName' % slot: self.tenant_username,
+                    **selected}
+                conn.reset_mock()
+                set_attributes.reset_mock()
+                role_uri = self._tenant_conf(
+                    conn, existing=existing, role_name=role_name)
+                with task_manager.acquire(self.context, self.node.uuid,
+                                          shared=False) as task:
+                    self.management.configure_tenant_user(
+                        task, role_name=role_name,
+                        privileges=settings['AssignedPrivileges'],
+                        oem_privileges=settings['OemPrivileges'])
+                    set_attributes.assert_has_calls([
+                        mock.call(task, {
+                            'Users.%d.UserName' % slot: self.tenant_username,
+                            'Users.%d.Password' % slot: self.tenant_password,
+                        }, target='iDRAC'),
+                        mock.call(task, selected, target='iDRAC'),
+                    ])
+                if existing:
+                    conn.patch.assert_called_once_with(role_uri, data=settings)
+                    conn.post.assert_not_called()
+                else:
+                    conn.post.assert_called_once_with(
+                        '/redfish/v1/AccountService/Roles',
+                        data={'RoleId': role_name, **settings})
+                    conn.patch.assert_not_called()
+                self.node.refresh()
+                self.assertEqual({}, self.node.extra)
+                self.assertNotIn(self.tenant_password, str(
+                    self.node.driver_internal_info))
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_invalid_input(
+            self, get_system, set_attrs, get_attrs):
+        valid = {'role_name': 'Tenant',
+                 'privileges': ['Login'], 'oem_privileges': []}
+        cases = [{'privileges': 'Login'}, {'privileges': []},
+                 {'oem_privileges': [1]}]
+        cases += [dict(role_name=name) for name in (
+            None, '', '   ', 123, 'Tenant/Admin', 'Tenant.Admin',
+            'Tenant Admin', 'Tenant\n', 'T\u00e9nant', 'Administrator',
+            'Operator', 'ReadOnly', 'administrator', 'OPERATOR', 'readonly')]
+        self._tenant_credentials()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.assertRaises(
+                TypeError, self.management.configure_tenant_user, task,
+                privileges=['Login'], oem_privileges=[])
+            for changes in cases:
+                with self.subTest(changes=changes):
+                    self.assertRaises(
+                        exception.InvalidParameterValue,
+                        self.management.configure_tenant_user,
+                        task, **(valid | changes))
+            task.node.lessee = None
+            self.assertRaises(
+                exception.InvalidParameterValue,
+                self.management.configure_tenant_user, task, **valid)
+        get_system.assert_not_called()
+        set_attrs.assert_not_called()
+        get_attrs.assert_not_called()
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_predefined_role(
+            self, get_system, set_attrs, get_attrs):
+        self._tenant_credentials()
+        get_attrs.return_value = {'Users.6.UserName': '',
+                                  'Users.6.Role': 'ReadOnly'}
+        system = get_system.return_value
+        system.root.json = {
+            'AccountService': {'@odata.id': '/redfish/v1/AccountService'}}
+        conn = system._conn
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            for role_name in ('Administrator', 'VendorBuiltIn'):
+                with self.subTest(role_name=role_name):
+                    self._tenant_conf(conn, existing=True, role_name=role_name,
+                                      is_predefined=True)
+                    self.assertRaises(
+                        exception.InvalidParameterValue,
+                        self.management.configure_tenant_user, task,
+                        role_name=role_name,
+                        privileges=['Login'], oem_privileges=[])
+        conn.patch.assert_not_called()
+        conn.post.assert_not_called()
+        set_attrs.assert_not_called()
+
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_role_failure(
+            self, get_system, get_attrs, set_attrs):
+        self._tenant_credentials()
+        get_attrs.return_value = {'Users.6.UserName': '',
+                                  'Users.6.Role': 'None'}
+        system = get_system.return_value
+        system.root.json = {
+            'AccountService': {'@odata.id': '/redfish/v1/AccountService'}}
+        self._tenant_conf(system._conn)
+        system._conn.post.side_effect = sushy.exceptions.SushyError(
+            message='Invalid privilege: UnsupportedPrivilege')
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            exc = self.assertRaises(
+                exception.RedfishError,
+                self.management.configure_tenant_user, task,
+                role_name='Tenant',
+                privileges=['Login'], oem_privileges=[])
+        self.assertIn('Invalid privilege: UnsupportedPrivilege', str(exc))
+        set_attrs.assert_not_called()
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_readback_failure(
+            self, get_system, set_attrs, get_attrs):
+        self._tenant_credentials()
+        system = get_system.return_value
+        system.root.json = {
+            'AccountService': {'@odata.id': '/redfish/v1/AccountService'}}
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            # A role readback with broader privileges stops account creation.
+            self._tenant_conf(system._conn)
+            get_attrs.return_value = {'Users.6.UserName': '',
+                                      'Users.6.Role': 'None'}
+            self.assertRaises(
+                exception.RedfishError,
+                self.management.configure_tenant_user, task,
+                role_name='Tenant',
+                privileges=['Login'], oem_privileges=[])
+            set_attrs.assert_not_called()
+            # Incomplete account readback also fails the step.
+            self._tenant_conf(system._conn)
+            get_attrs.side_effect = [
+                {'Users.6.UserName': '', 'Users.6.Role': 'None'}, {}]
+            self.assertRaises(
+                exception.RedfishError,
+                self.management.configure_tenant_user, task,
+                role_name='Tenant',
+                privileges=['Login', 'ConfigureComponents'],
+                oem_privileges=['AccessVirtualConsole'])
+            self.assertEqual(2, set_attrs.call_count)
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_no_free_slot(
+            self, get_system, set_attrs, get_attrs):
+        self._tenant_credentials()
+        get_attrs.return_value = {'Users.6.UserName': 'someone-else',
+                                  'Users.6.Privilege': 0}
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.assertRaises(
+                exception.InvalidParameterValue,
+                self.management.configure_tenant_user, task,
+                role_name='Tenant', privileges=['Login'],
+                oem_privileges=[])
+        set_attrs.assert_not_called()
+        get_system.assert_not_called()
+
+    def test_created_role_uri(self):
+        roles = '/redfish/v1/AccountService/Roles'
+        built = mock.Mock(headers={},
+                          **{'json.side_effect': ValueError('no body')})
+        for response, expected in (
+                (mock.Mock(headers={
+                    'Location': 'https://10.0.0.1' + roles + '/Custom'}),
+                 roles + '/Custom'),
+                (mock.Mock(headers={'Location': roles + '/Custom'}),
+                 roles + '/Custom'),
+                (mock.Mock(headers={}, **{'json.return_value': {
+                    '@odata.id': roles + '/Custom'}}),
+                 roles + '/Custom'),
+                (mock.Mock(headers={}, **{'json.return_value': {}}),
+                 roles + '/Tenant'),
+                (built, roles + '/Tenant')):
+            with self.subTest(response=response):
+                self.assertEqual(expected, drac_mgmt._created_role_uri(
+                    response, roles + '/', 'Tenant'))
+
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_role_reads_back_created_uri(
+            self, get_system, set_attrs):
+        system = get_system.return_value
+        system.root.json = {
+            'AccountService': {'@odata.id': '/redfish/v1/AccountService'}}
+        conn = system._conn
+        self._tenant_conf(conn)
+        conn.post.return_value = mock.Mock(headers={
+            'Location': '/redfish/v1/AccountService/Roles/Custom-1'})
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            drac_mgmt._configure_tenant_role(
+                task, 'Tenant', ['Login', 'ConfigureComponents'],
+                ['AccessVirtualConsole'])
+        conn.get.assert_called_with(
+            '/redfish/v1/AccountService/Roles/Custom-1')
+
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_role_repeated_runs(self, get_system):
+        service_uri = '/redfish/v1/AccountService'
+        roles_uri = service_uri + '/Roles'
+        role_uri = roles_uri + '/Custom-1'
+        system = get_system.return_value
+        system.root.json = {'AccountService': {'@odata.id': service_uri}}
+        conn = system._conn
+        settings = {'AssignedPrivileges': ['Login'], 'OemPrivileges': []}
+        role = {'RoleId': 'Tenant', 'IsPredefined': False, **settings}
+        conn.get.side_effect = [
+            mock.Mock(**{'json.return_value': body}) for body in (
+                {'Roles': {'@odata.id': roles_uri}},
+                {'Members': []},
+                role,
+                {'Roles': {'@odata.id': roles_uri}},
+                {'Members': [{'@odata.id': role_uri}]},
+                role,
+                role,
+            )]
+        conn.post.return_value = mock.Mock(headers={'Location': role_uri})
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            for _ in range(2):
+                drac_mgmt._configure_tenant_role(
+                    task, 'Tenant', settings['AssignedPrivileges'],
+                    settings['OemPrivileges'])
+        conn.post.assert_called_once_with(
+            roles_uri, data={'RoleId': 'Tenant', **settings})
+        conn.patch.assert_called_once_with(role_uri, data=settings)
+
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_role_missing_is_predefined(self, get_system):
+        # A role that omits IsPredefined is treated as a custom role.
+        system = get_system.return_value
+        system.root.json = {
+            'AccountService': {'@odata.id': '/redfish/v1/AccountService'}}
+        conn = system._conn
+        role_uri = self._tenant_conf(conn, existing=True)
+        responses = list(conn.get.side_effect)
+        responses[2] = mock.Mock(**{'json.return_value': {'RoleId': 'tenant'}})
+        conn.get.side_effect = responses
+        settings = {'AssignedPrivileges': ['Login', 'ConfigureComponents'],
+                    'OemPrivileges': ['AccessVirtualConsole']}
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            drac_mgmt._configure_tenant_role(
+                task, 'Tenant', settings['AssignedPrivileges'],
+                settings['OemPrivileges'])
+        conn.patch.assert_called_once_with(role_uri, data=settings)
+        conn.post.assert_not_called()
+
+    def test_select_tenant_slot_reuses_stale_slot(self):
+        current = {'Users.%d.UserName' % slot: 'ops-%d' % slot
+                   for slot in range(6, 17)}
+        current['Users.12.UserName'] = 't-aaaaaaaaaaaa'
+        self.assertEqual(12, drac_mgmt._select_tenant_slot(
+            current, 't-bbbbbbbbbbbb', stale=[12]))
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_replaces_other_project(
+            self, get_system, set_attrs, get_attrs):
+        self._tenant_credentials()
+        # Every slot is taken: operator accounts are kept and the previous
+        # project's account is removed to make room.
+        current = {'Users.%d.UserName' % slot: 'ops-%d' % slot
+                   for slot in range(6, 17)}
+        current['Users.7.UserName'] = 't-aaaaaaaaaaaa'
+        current['Users.7.Privilege'] = 505
+        attributes = {
+            'Users.7.Enable': 'Enabled',
+            'Users.7.IpmiLanPrivilege': 'No Access',
+            'Users.7.IpmiSerialPrivilege': 'No Access',
+            'Users.7.SolEnable': 'Disabled',
+            'Users.7.ProtocolEnable': 'Disabled',
+            'Users.7.EnableSNMPv3Passphrase': 'Disabled',
+            'Users.7.Privilege': 1,
+        }
+        get_attrs.side_effect = [
+            current,
+            {**current, 'Users.7.UserName': self.tenant_username,
+             **attributes},
+        ]
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.management.configure_tenant_user(
+                task, role_name='Tenant', privileges=['Login'],
+                oem_privileges=[])
+            self.assertEqual([
+                mock.call(task, {'Users.7.Enable': 'Disabled'},
+                          target='iDRAC'),
+                mock.call(task, {'Users.7.UserName': ''}, target='iDRAC'),
+                mock.call(task, {
+                    'Users.7.UserName': self.tenant_username,
+                    'Users.7.Password': self.tenant_password,
+                }, target='iDRAC'),
+                mock.call(task, attributes, target='iDRAC'),
+            ], set_attrs.call_args_list)
+        get_system.assert_not_called()
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    def test_configure_tenant_user_removes_duplicates(
+            self, set_attrs, get_attrs):
+        self._tenant_credentials()
+        current = {'Users.6.UserName': self.tenant_username,
+                   'Users.6.Privilege': 1,
+                   'Users.9.UserName': self.tenant_username,
+                   'Users.9.Privilege': 511}
+        attributes = {
+            'Users.6.Enable': 'Enabled',
+            'Users.6.IpmiLanPrivilege': 'No Access',
+            'Users.6.IpmiSerialPrivilege': 'No Access',
+            'Users.6.SolEnable': 'Disabled',
+            'Users.6.ProtocolEnable': 'Disabled',
+            'Users.6.EnableSNMPv3Passphrase': 'Disabled',
+            'Users.6.Privilege': 1,
+        }
+        get_attrs.side_effect = [
+            current,
+            {**current, **attributes, 'Users.9.UserName': ''},
+        ]
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.management.configure_tenant_user(
+                task, role_name='Tenant', privileges=['Login'],
+                oem_privileges=[])
+            self.assertEqual([
+                mock.call(task, {'Users.9.Enable': 'Disabled'},
+                          target='iDRAC'),
+                mock.call(task, {'Users.9.UserName': ''}, target='iDRAC'),
+                mock.call(task, {'Users.6.UserName': self.tenant_username,
+                                 'Users.6.Password': self.tenant_password},
+                          target='iDRAC'),
+                mock.call(task, attributes, target='iDRAC'),
+            ], set_attrs.call_args_list)
+
+    def test_get_clean_steps_tenant_removal(self):
+        task = mock.Mock()
+        original = self.management.get_clean_steps(task)
+        for key_file, priority in (('/etc/tenant-master', 100), (None, 0)):
+            with self.subTest(key_file=key_file):
+                self.config(tenant_master_key_file=key_file, group='drac')
+                steps = self.management.get_clean_steps(task)
+                removal = next(step for step in steps
+                               if step['step'] == 'remove_tenant_users')
+                self.assertEqual(priority, removal['priority'])
+                self.assertFalse(removal['requires_ramdisk'])
+                self.assertFalse(removal['abortable'])
+                self.assertEqual(
+                    [step for step in original
+                     if step['step'] != 'remove_tenant_users'],
+                    [step for step in steps
+                     if step['step'] != 'remove_tenant_users'])
+        self.assertEqual(original, self.management.clean_steps)
+
+    def test_configure_tenant_user_step_registration(self):
+        task = mock.Mock()
+        for get_steps in (self.management.get_deploy_steps,
+                          self.management.get_clean_steps,
+                          self.management.get_service_steps):
+            with self.subTest(get_steps=get_steps.__name__):
+                step = next(step for step in get_steps(task)
+                            if step['step'] == 'configure_tenant_user')
+                self.assertEqual(0, step['priority'])
+                self.assertFalse(step['abortable'])
+                self.assertEqual({'role_name', 'privileges', 'oem_privileges'},
+                                 set(step['argsinfo']))
+                self.assertTrue(all(arg['required']
+                                    for arg in step['argsinfo'].values()))
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    def test_remove_tenant_users(self, set_attrs, get_attrs):
+        current = {'Users.2.UserName': 'root',
+                   'Users.5.UserName': 'uc-abc1234',
+                   'Users.6.UserName': 'ops',
+                   'Users.8.UserName': 't-aaaaaaaaaaaa',
+                   'Users.9.UserName': 't-bbbbbbbbbbbb'}
+        get_attrs.side_effect = [
+            current,
+            {**current, 'Users.8.UserName': '', 'Users.9.UserName': ''},
+        ]
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.management.remove_tenant_users(task)
+            self.assertEqual([
+                mock.call(task, {'Users.8.Enable': 'Disabled'},
+                          target='iDRAC'),
+                mock.call(task, {'Users.8.UserName': ''}, target='iDRAC'),
+                mock.call(task, {'Users.9.Enable': 'Disabled'},
+                          target='iDRAC'),
+                mock.call(task, {'Users.9.UserName': ''}, target='iDRAC'),
+            ], set_attrs.call_args_list)
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    def test_remove_tenant_users_none(self, set_attrs, get_attrs):
+        get_attrs.return_value = {'Users.6.UserName': 'ops',
+                                  'Users.7.UserName': ''}
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.management.remove_tenant_users(task)
+        set_attrs.assert_not_called()
+        get_attrs.assert_called_once()
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    def test_remove_tenant_users_readback_failure(self, set_attrs, get_attrs):
+        current = {'Users.8.UserName': 't-aaaaaaaaaaaa'}
+        get_attrs.side_effect = [current, current]
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.assertRaisesRegex(exception.RedfishError,
+                                   'Tenant accounts remain',
+                                   self.management.remove_tenant_users, task)
+
+    def test_same_attribute(self):
+        same = drac_mgmt._same_attribute
+        self.assertTrue(same(505, '505'))
+        self.assertTrue(same(505, '0x1f9'))
+        self.assertTrue(same(505, 505))
+        self.assertFalse(same(505, 'bogus'))
+        self.assertTrue(same('Tenant', 'tenant'))
+        self.assertFalse(same(505, 506))
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_idrac9(
+            self, get_system, set_attrs, get_attrs):
+        self._tenant_credentials()
+        attributes = {
+            'Users.6.Enable': 'Enabled',
+            'Users.6.Privilege': 505,
+            'Users.6.IpmiLanPrivilege': 'No Access',
+            'Users.6.IpmiSerialPrivilege': 'No Access',
+            'Users.6.SolEnable': 'Disabled',
+            'Users.6.ProtocolEnable': 'Disabled',
+            'Users.6.EnableSNMPv3Passphrase': 'Disabled',
+        }
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            for previous in (0, 511):
+                with self.subTest(previous=previous):
+                    set_attrs.reset_mock()
+                    slot = 6 if previous == 0 else 9
+                    selected = {
+                        key.replace('Users.6.', 'Users.%d.' % slot): value
+                        for key, value in attributes.items()}
+                    get_attrs.side_effect = [
+                        {'Users.6.UserName': 'someone-else',
+                         'Users.%d.UserName' % slot: '',
+                         'Users.%d.Privilege' % slot: previous},
+                        {'Users.%d.UserName' % slot: self.tenant_username,
+                         **selected},
+                    ]
+                    self.management.configure_tenant_user(
+                        task, role_name='Tenant',
+                        privileges=['Login', 'ConfigureSelf',
+                                    'ConfigureComponents'],
+                        oem_privileges=['AccessVirtualConsole',
+                                        'AccessVirtualMedia', 'ClearLogs',
+                                        'ExecuteDebugCommands', 'TestAlerts'])
+                    self.assertEqual([
+                        mock.call(task, {
+                            'Users.%d.UserName' % slot: self.tenant_username,
+                            'Users.%d.Password' % slot: self.tenant_password,
+                        }, target='iDRAC'),
+                        mock.call(task, selected, target='iDRAC'),
+                    ], set_attrs.call_args_list)
+        get_system.assert_not_called()
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_idrac9_invalid_privilege(
+            self, get_system, set_attrs, get_attrs):
+        self._tenant_credentials()
+        get_attrs.return_value = {'Users.6.UserName': '',
+                                  'Users.6.Privilege': 0}
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            for privileges, oem_privileges in (
+                    (['Unknown'], []), (['ClearLogs'], []),
+                    (['Login'], ['Unknown']), ([], ['ConfigureUsers'])):
+                with self.subTest(privileges=privileges,
+                                  oem_privileges=oem_privileges):
+                    self.assertRaises(
+                        exception.InvalidParameterValue,
+                        self.management.configure_tenant_user, task,
+                        role_name='Tenant', privileges=privileges,
+                        oem_privileges=oem_privileges)
+        get_system.assert_not_called()
+        set_attrs.assert_not_called()
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_idrac9_readback_failure(
+            self, get_system, set_attrs, get_attrs):
+        self._tenant_credentials()
+        get_attrs.side_effect = [
+            {'Users.6.UserName': '', 'Users.6.Privilege': 0},
+            {'Users.6.UserName': self.tenant_username,
+             'Users.6.Enable': 'Enabled',
+             'Users.6.Privilege': 511, 'Users.6.IpmiLanPrivilege': 'No Access',
+             'Users.6.IpmiSerialPrivilege': 'No Access',
+             'Users.6.SolEnable': 'Disabled',
+             'Users.6.ProtocolEnable': 'Disabled',
+             'Users.6.EnableSNMPv3Passphrase': 'Disabled'},
+        ]
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.assertRaises(
+                exception.RedfishError, self.management.configure_tenant_user,
+                task, role_name='Tenant',
+                privileges=['Login', 'ConfigureSelf', 'ConfigureComponents'],
+                oem_privileges=[])
+        self.assertEqual(2, set_attrs.call_count)
+        get_system.assert_not_called()
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_unsupported_attributes(
+            self, get_system, set_attrs, get_attrs):
+        self._tenant_credentials()
+        get_attrs.return_value = {'Users.6.UserName': ''}
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.assertRaises(
+                exception.RedfishError, self.management.configure_tenant_user,
+                task, role_name='Tenant',
+                privileges=['Login'], oem_privileges=[])
+        get_system.assert_not_called()
+        set_attrs.assert_not_called()
+
     # configure_snmpv3_user tests
 
     def _snmpv3_conf(self, master='test-master-key-0123456789abcdefgh',
@@ -874,12 +1555,16 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
                               task, slot=1)
 
     def test_configure_snmpv3_user_bad_slot_too_high(self):
+        # Slots 6-16 belong to configure_tenant_user.
         self._snmpv3_conf(username='sl1-monitor')
         with task_manager.acquire(self.context, self.node.uuid,
                                   shared=False) as task:
-            self.assertRaises(exception.InvalidParameterValue,
-                              self.management.configure_snmpv3_user,
-                              task, slot=17)
+            for slot in (6, 16, 17):
+                with self.subTest(slot=slot):
+                    self.assertRaisesRegex(
+                        exception.InvalidParameterValue, 'from 3 to 5',
+                        self.management.configure_snmpv3_user,
+                        task, slot=slot)
 
     @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
     def test_configure_snmpv3_user_slot_2_rejected(self, mock_set):
