@@ -1,0 +1,27 @@
+---
+features:
+  - |
+    Adds the ``configure_tenant_user`` and ``remove_tenant_users`` clean and
+    service steps to the ``idrac-redfish`` management interface.
+    ``configure_tenant_user`` is also a deploy step at priority zero,
+    available for use in deployment steps or deploy templates.
+    ``configure_tenant_user`` configures a tenant account for the node's
+    lessee project on iDRAC9 (per-user privilege bitmask) or iDRAC10 (custom
+    role). The username is derived from the project ID; the password is
+    derived from both the project ID and the tenant master key in
+    ``[drac]tenant_master_key_file``. The ``ironic.common.tenant_user`` helper
+    also prints a project's credentials.
+    Accounts of other projects and duplicate accounts in slots 6-16 are
+    removed, so a node holds at most one tenant account.
+    ``remove_tenant_users`` removes managed tenant accounts in slots 6-16.
+    When ``[drac]tenant_master_key_file`` is set, it runs in priority-based
+    automated cleaning with priority 100; change this with
+    ``[conductor]clean_step_priority_override``. For runbook-based automated
+    cleaning, add the step to the runbook. Slots 1-5 and other accounts are
+    preserved. The step refuses built-in BMC roles, including standard
+    predefined role names even when the BMC omits ``IsPredefined``.
+upgrade:
+  - |
+    ``configure_snmpv3_user`` now accepts only slots 3-5. Slots 6-16 belong to
+    ``configure_tenant_user``. Move any SNMPv3 account configured in slots
+    6-16 to slot 3, 4 or 5.

@@ -132,7 +132,7 @@ hardware type using Redfish for all interfaces:
 
 .. code-block:: bash
 
-    baremetal node create --driver idrac \
+    openstack baremetal node create --driver idrac \
         --driver-info redfish_username=user \
         --driver-info redfish_password=pa$$w0rd \
         --driver-info redfish_address=drac.host \
@@ -255,14 +255,14 @@ directly.
 For example, to set the NTP servers on an active node with a service step
 (no ramdisk is required, as these steps run entirely out of band)::
 
-    baremetal node service $NODE --disable-ramdisk --service-steps \
+    openstack baremetal node service $NODE --disable-ramdisk --service-steps \
         '[{"interface": "management", "step": "set_ntp_servers",
            "args": {"ntp_servers": ["10.0.0.1", "10.0.0.2"],
                     "timezone": "US/Central"}}]'
 
 The same steps can be bundled into a :doc:`runbook </admin/runbooks>` and
-applied with ``baremetal node service --runbook <RUNBOOK> $NODE``. A runbook
-that configures OIDC must run the steps in this order:
+applied with ``openstack baremetal node service --runbook <RUNBOOK> $NODE``.
+A runbook that configures OIDC must run the steps in this order:
 
 #. ``set_dns_servers``, so the iDRAC can resolve the provider name.
 #. ``set_ntp_servers``, so token and certificate validity checks use the
@@ -301,6 +301,137 @@ that configures OIDC must run the steps in this order:
    that an attribute is unknown, supply the correct name for your firmware
    through ``extra_attributes``.
 
+iDRAC9 and iDRAC10 tenant user
+------------------------------
+
+The ``idrac-redfish`` management interface provides the out-of-band steps
+``configure_tenant_user`` (deploy, clean and service) and
+``remove_tenant_users`` (clean and service). Each project gets its own
+tenant account, derived from a master key and the project ID. No per-project
+secret is stored.
+
+Configure the master key
+~~~~~~~~~~~~~~~~~~~~~~~~
+
+Configure the path to a UTF-8 master key file:
+
+.. code-block:: ini
+
+   [drac]
+   tenant_master_key_file = /etc/ironic/tenant-master/key
+
+The file is read on every invocation, without interpolation or whitespace
+removal, and must contain at least 32 characters. The username is derived
+from the node's ``lessee`` project ID. The step fails before any BMC writes
+if the node has no lessee; the ``owner`` is not used. The password is derived
+with HMAC-SHA256 by ``ironic.common.tenant_user``. To look up a project's
+credentials, run:
+
+.. code-block:: console
+
+   python -m ironic.common.tenant_user <project id> \
+     --master-key-file /etc/ironic/tenant-master/key
+
+Credentials are not accepted as step arguments or saved in node state.
+Changing the master key changes every tenant password; rerun the step on each
+node afterwards.
+
+Configure accounts during deployment
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+The ``configure_tenant_user`` deploy step has priority zero by default.
+Enable it explicitly through deployment steps or a
+:doc:`deploy template </admin/node-deployment>`, using the arguments shown
+below. The account belongs to the node's ``lessee`` project.
+Automatic lessee assignment does not replace an existing lessee.
+
+Configure an account manually
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+For an existing instance, request ``configure_tenant_user`` as a service
+step. It is also available as a clean step. Both run without a ramdisk.
+
+``configure_tenant_user`` reuses the project's account in slots 6-16, or
+selects the first free slot in that range. Accounts in that range with the
+``t-`` username shape that belong to other projects, and duplicate accounts
+for the same project, are removed first, so a node holds at most one tenant
+account. Other accounts are never changed. The step fails before BMC writes
+if no tenant slot is available. A typical step is:
+
+.. code-block:: json
+
+   {
+     "interface": "management",
+     "step": "configure_tenant_user",
+     "args": {
+       "role_name": "Tenant",
+       "privileges": ["Login", "ConfigureSelf", "ConfigureComponents"],
+       "oem_privileges": ["AccessVirtualConsole", "AccessVirtualMedia",
+                          "ClearLogs"]
+     }
+   }
+
+Roles and permissions
+~~~~~~~~~~~~~~~~~~~~~
+
+On iDRAC10, the required ``role_name`` argument selects the custom role to
+create or update; the example uses ``Tenant``. Role names may contain only
+ASCII letters, digits, underscores and hyphens. The ``privileges`` list must
+not be empty; ``oem_privileges`` may be empty. Every run replaces both
+privilege lists, including removal of privileges previously granted to the
+role. This also affects other accounts using that role on the same BMC.
+The role's permissions are read back before writing the account credentials.
+The predefined role names ``Administrator``, ``Operator`` and ``ReadOnly``
+are rejected before any BMC writes, regardless of case. Existing roles marked
+``IsPredefined`` by the BMC cannot be modified. Role lookup ignores case.
+
+The step is not atomic and does not roll back successful writes after a
+failure. Stale tenant accounts are removed before the iDRAC10 role lookup
+and update; a role failure leaves those accounts removed.
+On iDRAC10, if writing credentials or account settings fails after
+the role update, the role retains its new permissions, including for other
+accounts using it. On both generations, credentials may be updated even if
+the subsequent account settings write or readback fails. Inspect the BMC
+state after a failure; rerunning the step reapplies the requested settings.
+
+On iDRAC9, the same privilege lists are translated to the per-user
+``Users.<slot>.Privilege`` bitmask. No named role is created, and
+``role_name`` remains required but is unused. ``ConfigureSelf`` has no
+independently configurable bit in this interface; it does not add a bit
+or grant Configure Users. Other unrecognized privilege names are rejected
+before changing the account. Each run replaces the full bitmask for the
+selected user, including removal of previously granted privileges.
+
+Both generations verify the applied account settings through readback.
+The example omits ``ConfigureManager`` (Configure iDRAC) and
+``ConfigureUsers`` while retaining ``ConfigureComponents`` (Control and
+Configure System).
+
+Slots 1-5 are reserved for operator-managed accounts and are never modified.
+IPMI, SOL and SNMP access are disabled for the tenant account.
+
+Remove tenant access
+~~~~~~~~~~~~~~~~~~~~
+
+``remove_tenant_users`` takes no arguments. It disables and deletes every
+account in slots 6-16 with the ``t-`` username shape. When
+``[drac]tenant_master_key_file`` is set, it runs in priority-based automated
+cleaning with priority 100, before ``erase_devices_metadata`` (99), so tenant
+access is removed whenever a node is cleaned, for example after its instance
+is deleted. Priority-based automated cleaning always boots the ramdisk, even
+when every enabled step is out-of-band. Use
+``[conductor]clean_step_priority_override`` to change the priority, or set it
+to ``0`` to disable the step:
+
+.. code-block:: ini
+
+   [conductor]
+   clean_step_priority_override = management.remove_tenant_users:0
+
+If automated cleaning uses a runbook
+(``[conductor]automated_cleaning_runbook``), add ``remove_tenant_users`` to it.
+If every step in that runbook is out-of-band, cleaning skips the ramdisk.
+
 SNMPv3 monitoring user
 ----------------------
 
@@ -335,10 +466,8 @@ Monitoring provisioning must use the same effective username and the shared
 helper's passphrases.
 
 The default user slot is 3, authentication protocol is SHA, and privacy
-protocol is AES. Valid slots are 3 to 16; slots 1 and 2 are rejected because
-slot 2 holds the factory root administrator account on iDRAC9. Choose a
-dedicated monitoring slot that is not used by another account. For example,
-the following step configures slot 5:
+protocol is AES. Use a dedicated monitoring slot from 3 to 5 that is not used
+by another account. For example, the following step configures slot 5:
 
 .. code-block:: json
 
@@ -461,7 +590,7 @@ hot spare physical disks, and clears foreign configuration:
 
 .. code-block:: bash
 
-  baremetal node clean --clean-steps \
+  openstack baremetal node clean --clean-steps \
     '[{"interface": "raid", "step": "delete_configuration"}]' ${node_uuid}
 
 
@@ -470,7 +599,7 @@ configuration:
 
 .. code-block:: bash
 
-  baremetal node set --target-raid-config '{ "logical_disks":
+  openstack baremetal node set --target-raid-config '{ "logical_disks":
     [ { "controller": "RAID.Integrated.1-1",
         "is_root_volume": true,
         "physical_disks": [
@@ -484,7 +613,7 @@ The following command can be used to create a RAID configuration:
 
 .. code-block:: bash
 
-  baremetal node clean --clean-steps \
+  openstack baremetal node clean --clean-steps \
     '[{"interface": "raid", "step": "create_configuration"}]' <node>
 
 

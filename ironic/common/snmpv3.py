@@ -26,10 +26,11 @@ auth or privacy passphrases.
 
 import argparse
 import configparser
-import hmac
 import json
 import os
 import re
+
+from ironic.common import bmc_credentials
 
 
 def normalize_service_tag(service_tag):
@@ -69,16 +70,13 @@ def derive_credentials(master_key, service_tag, prefix='uc'):
     ``<prefix>-<lowercase service tag>``. It is deliberately excluded from the
     HMAC message, so changing the prefix never changes the passphrases.
     """
-    if not isinstance(master_key, str) or len(master_key) < 32:
-        raise ValueError('SNMPv3 master key must contain at least '
-                         '32 characters')
     tag = normalize_service_tag(service_tag)
     prefix = normalize_prefix(prefix)
     result = {'username': prefix + '-' + tag.lower()}
     for purpose in ('auth', 'privacy'):
         message = ('ironic-snmpv3:v1:%s:%s' % (purpose, tag)).encode('ascii')
-        result[purpose + '_passphrase'] = hmac.new(
-            master_key.encode('utf-8'), message, 'sha256').hexdigest()[:32]
+        result[purpose + '_passphrase'] = bmc_credentials.derive_digest(
+            master_key, message).hex()[:32]
     return result
 
 
