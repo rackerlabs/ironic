@@ -413,12 +413,46 @@ IPMI, SOL and SNMP access are disabled for the tenant account.
 Remove tenant access
 ~~~~~~~~~~~~~~~~~~~~
 
-``remove_tenant_users`` takes no arguments. It disables and deletes every
-account in slots 6-16 with the ``t-`` username shape. When
-``[drac]tenant_master_key_file`` is set, it runs in priority-based automated
-cleaning with priority 100, before ``erase_devices_metadata`` (99), so tenant
-access is removed whenever a node is cleaned, for example after its instance
-is deleted. Priority-based automated cleaning always boots the ramdisk, even
+``remove_tenant_users`` takes no arguments. It disables every account in
+slots 6-16 with the ``t-`` username shape, then resets each slot so its
+username, privileges, role and password hashes are cleared. The step fails if
+any of these settings remain.
+
+On iDRAC10, the step deletes each account through the Redfish
+``AccountService`` and verifies the reset at once; the firmware rejects the
+Server Configuration Profile reset. A deleted iDRAC10 slot keeps the
+``ReadOnly`` role, which counts as reset only while the slot is blank and
+disabled with no credential hashes. A retry after a partial failure skips
+slots that are already reset.
+
+On iDRAC9, the step resets all slots with one Server Configuration Profile
+import. The import must change a non-empty username to empty to clear leftover
+privileges and hashes, so tracked slots with blank usernames first receive a
+temporary ``t-`` username in the same PATCH that disables them. The step waits
+asynchronously while the conductor polls the persisted import task, including
+after a conductor restart. Imports use ``NoReboot``; the step does not power on
+or reboot the server. The step fails if the import fails, or is still running
+or cannot be polled after 300 seconds. If the task cannot be polled, the Dell
+job decides: a failed job fails the step at once, and a completed or deleted
+job, or a task the BMC reports as not found, leaves the result to the account
+readback. A retry waits another 300 seconds for an import that may still be
+running. An import the BMC reports as running is always followed; use
+``clear_job_queue`` to end a stuck import. After three failed waits on an
+import whose state cannot be read, the step stops following it and the next
+retry submits a new import.
+
+After any reset import, both steps run again and rescan slots 6-16, so
+cleaning also removes accounts that an interrupted configuration left behind.
+Configuration resumes with fresh attributes after a successful reset.
+Unfinished removals are recorded in the node's internal state and retried by
+later removal or configuration attempts, even if the username was already
+cleared. If a tracked slot now holds a non-tenant account, its marker is
+dropped with a warning and the account is left untouched.
+
+When ``[drac]tenant_master_key_file`` is set, the step runs in priority-based
+automated cleaning with priority 100, before ``erase_devices_metadata`` (99),
+so tenant access is removed whenever a node is cleaned, for example after its
+instance is deleted. Priority-based automated cleaning always boots the ramdisk, even
 when every enabled step is out-of-band. Use
 ``[conductor]clean_step_priority_override`` to change the priority, or set it
 to ``0`` to disable the step:

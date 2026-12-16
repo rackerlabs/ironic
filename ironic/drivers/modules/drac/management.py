@@ -122,6 +122,34 @@ _TENANT_USER_SLOTS = range(6, _MAX_IDRAC_USER_SLOT + 1)
 # Revoke tenant access before erase_devices_metadata (99).
 _REMOVE_TENANT_USERS_PRIORITY = 100
 
+_TENANT_ACCOUNT_RESET_TIMEOUT = 300
+# Failed waits on an import whose state cannot be read before it is
+# dropped and the next retry submits a new import. An import the BMC
+# reports as running is always followed.
+_TENANT_RESET_MAX_FAILURES = 3
+# Returned by _finished_reset_job when the Dell job no longer exists.
+_RESET_JOB_GONE = object()
+# Per-user attribute name endings that hold credential material.
+_TENANT_SECRET_SUFFIXES = ('Key', 'PasswordSalt', 'SHA256Password')
+# iDRAC10 Role values of an unused account (lower case). Deleting an
+# account on iDRAC10 1.30 restores ReadOnly. Only checked once the slot
+# is blank and disabled, so a named or enabled ReadOnly account remains.
+_EMPTY_ROLES = ('', 'none', 'readonly')
+_TENANT_REMOVAL_PENDING = 'tenant_user_removal_pending'
+_TENANT_REMOVAL_TASK = 'tenant_user_removal_task'
+_TENANT_STEPS = ('configure_tenant_user', 'remove_tenant_users')
+_TENANT_WAIT_STATES = frozenset([states.CLEANWAIT, states.DEPLOYWAIT,
+                                 states.SERVICEWAIT])
+# Clearing UserName through DellAttributes leaves password hashes behind.
+# A Server Configuration Profile import resets all settings for the user,
+# on iDRAC9 and iDRAC10.
+_TENANT_RESET_PROFILE = (
+    '<SystemConfiguration><Component FQDD="iDRAC.Embedded.1">'
+    '%s</Component></SystemConfiguration>')
+_TENANT_RESET_USER = (
+    '<Attribute Name="Users.%(slot)d#UserName"></Attribute>'
+    '<Attribute Name="Users.%(slot)d#Enable">Disabled</Attribute>')
+
 # iDRAC9 per-user privilege bits (iDRAC.Users.Privilege). ConfigureSelf has
 # no independently configurable bit in this interface.
 _IDRAC9_PRIVILEGES = {
@@ -179,21 +207,226 @@ def _derive_tenant_credentials(node):
         raise exception.InvalidParameterValue(str(exc)) from None
 
 
-def _tenant_slots(current):
-    """Return slots 6-16 holding an account with a derived tenant username."""
-    return [slot for slot in _TENANT_USER_SLOTS
-            if tenant_user.is_tenant_username(
-                current.get('Users.%d.UserName' % slot))]
+def _tenant_slots(node, current):
+    """Find tenant accounts, including slots with an unfinished removal.
+
+    A pending slot that now holds a non-tenant account is skipped; its
+    marker is dropped when the next removal is recorded.
+    """
+    slots = {slot for slot in _TENANT_USER_SLOTS
+             if tenant_user.is_tenant_username(
+                 current.get('Users.%d.UserName' % slot))}
+    for slot in node.driver_internal_info.get(_TENANT_REMOVAL_PENDING, []):
+        username = current.get('Users.%d.UserName' % slot)
+        if username != '' and not tenant_user.is_tenant_username(username):
+            LOG.warning('Dropping pending tenant removal for slot %(slot)d '
+                        'on node %(node)s: it no longer contains a tenant '
+                        'account or an empty username',
+                        {'slot': slot, 'node': node.uuid})
+            continue
+        slots.add(slot)
+    return sorted(slots)
 
 
-def _remove_tenant_account(task, slot):
-    """Disable, then delete, the account in a tenant slot."""
+def _check_reset_task(monitor):
+    """Raise unless the SCP import task finished successfully."""
+    reset_task = monitor.get_task()
+    if (reset_task.task_state == sushy.TASK_STATE_COMPLETED
+            and reset_task.task_status in (sushy.HEALTH_OK,
+                                           sushy.HEALTH_WARNING)):
+        return
+    messages = [m.message for m in (reset_task.messages or [])
+                if m.message is not None]
+    raise exception.RedfishError(
+        error=_('Tenant account reset import did not complete '
+                '(state %(state)s, status %(status)s): %(messages)s') %
+        {'state': reset_task.task_state, 'status': reset_task.task_status,
+         'messages': ', '.join(messages)})
+
+
+def _tenant_slot_reset_remains(applied, slot):
+    """Whether a slot still holds a tenant name, grants or secrets."""
     prefix = 'Users.%d.' % slot
-    # Disable first so a failed delete never leaves a usable account.
-    drac_utils.set_dell_attributes(task, {prefix + 'Enable': 'Disabled'},
-                                   target='iDRAC')
-    drac_utils.set_dell_attributes(task, {prefix + 'UserName': ''},
-                                   target='iDRAC')
+    if (applied.get(prefix + 'UserName') != ''
+            or applied.get(prefix + 'Enable') != 'Disabled'
+            or not _same_attribute(0, applied.get(prefix + 'Privilege', 0))):
+        return True
+    # iDRAC10 grants access through Role, not Privilege.
+    role = applied.get(prefix + 'Role')
+    if role is not None and role.lower() not in _EMPTY_ROLES:
+        return True
+    # Any non-empty value fails the check, including a masked placeholder:
+    # a leftover credential must never be reported as removed.
+    return any(value for key, value in applied.items()
+               if key.startswith(prefix)
+               and key.endswith(_TENANT_SECRET_SUFFIXES))
+
+
+def _exposes_user_attribute(current, name):
+    """Whether Dell attributes expose a per-user attribute in slots 6-16."""
+    return any('Users.%d.%s' % (slot, name) in current
+               for slot in _TENANT_USER_SLOTS)
+
+
+def _delete_tenant_accounts(task, slots, current):
+    """Disable, then delete tenant accounts through AccountService.
+
+    iDRAC10 rejects the SCP reset (SYS067), but a Redfish DELETE resets
+    the slot to its unused defaults synchronously.
+    """
+    disable = {'Users.%d.Enable' % slot: 'Disabled' for slot in slots
+               if current.get('Users.%d.UserName' % slot) != ''}
+    if disable:
+        drac_utils.set_dell_attributes(task, disable, target='iDRAC')
+    system = redfish_utils.get_system(task.node)
+    conn = system._conn
+    try:
+        service_uri = system.root.json['AccountService']['@odata.id']
+        accounts_uri = conn.get(service_uri).json()['Accounts']['@odata.id']
+        members = {member['@odata.id'].rstrip('/').rsplit('/', 1)[-1]:
+                   member['@odata.id']
+                   for member in conn.get(accounts_uri).json()['Members']}
+        for slot in slots:
+            if not _tenant_slot_reset_remains(current, slot):
+                # Deleted by an earlier, partly failed attempt; firmware
+                # may reject a DELETE of an unused account.
+                continue
+            uri = members[str(slot)]
+            account = conn.get(uri).json()
+            username = account.get('UserName')
+            # Recheck ownership right before the delete.
+            if (account.get('Id') != str(slot)
+                    or (username != ''
+                        and not tenant_user.is_tenant_username(username))):
+                raise exception.RedfishError(
+                    error=_('Account %s is not a tenant account') % uri)
+            conn.delete(uri)
+    except (sushy.exceptions.SushyError, KeyError, ValueError) as exc:
+        raise exception.RedfishError(
+            error=_('Failed to delete tenant accounts for node %(node)s: '
+                    '%(error)s') % {'node': task.node.uuid,
+                                    'error': str(exc)}) from None
+
+
+def _remove_tenant_accounts(task, slots, current):
+    """Disable, then reset tenant slots including credentials and grants.
+
+    On iDRAC10 (per-user Role), delete the accounts and verify at once.
+    On iDRAC9, submit one Server Configuration Profile import and persist
+    its monitor; the periodic task verifies the reset. Slots stay pending
+    until the reset is verified. ``slots`` must include every pending slot
+    that still needs a reset.
+
+    :returns: True if an import was submitted and the step must wait,
+        False if the slots were reset or there was nothing to reset.
+    """
+    node = task.node
+    if not slots:
+        # Discard markers of slots that _tenant_slots dropped.
+        if _TENANT_REMOVAL_PENDING in node.driver_internal_info:
+            node.del_driver_internal_info(_TENANT_REMOVAL_PENDING)
+            node.save()
+        return False
+    if node.driver_internal_info.get(_TENANT_REMOVAL_PENDING) != slots:
+        # Persist before BMC writes: a partial reset can erase the username
+        # used to identify this account on the next cleaning/deployment retry.
+        node.set_driver_internal_info(_TENANT_REMOVAL_PENDING, slots)
+        node.save()
+    if _exposes_user_attribute(current, 'Role'):
+        _delete_tenant_accounts(task, slots, current)
+        _verify_tenant_account_reset(task, slots)
+        node.del_driver_internal_info(_TENANT_REMOVAL_PENDING)
+        node.save()
+        return False
+    # An SCP import leaves grants and hashes intact if UserName is already
+    # empty. Give blank pending slots a tenant-shaped name so the import
+    # actually resets them. Set the name and disable together: firmware may
+    # reject disabling an unnamed slot. Pending markers survive either write.
+    disable = {}
+    for slot in slots:
+        prefix = 'Users.%d.' % slot
+        disable[prefix + 'Enable'] = 'Disabled'
+        if current.get(prefix + 'UserName') == '':
+            disable[prefix + 'UserName'] = tenant_user.placeholder_username()
+    drac_utils.set_dell_attributes(task, disable, target='iDRAC')
+    profile = _TENANT_RESET_PROFILE % ''.join(
+        _TENANT_RESET_USER % {'slot': slot} for slot in slots)
+
+    monitor = drac_utils.execute_oem_manager_method(
+        task, 'reset tenant account',
+        lambda manager: manager.import_system_configuration(profile))
+    # Persist at once so a restart or retry follows this import.
+    node.set_driver_internal_info(_TENANT_REMOVAL_TASK, {
+        'uri': monitor.task_monitor_uri,
+        'slots': slots,
+    })
+    node.save()
+    return True
+
+
+def _task_not_found(exc):
+    """Whether polling failed only because the BMC no longer has the task.
+
+    get_task_monitor raises RedfishError for authentication and client
+    errors too; only a wrapped 404 means the task is gone.
+    """
+    return isinstance(exc.__context__, sushy.exceptions.ResourceNotFoundError)
+
+
+def _finished_reset_job(task, uri):
+    """Return the JSON of a running or finished Dell reset job.
+
+    Some firmware answers the task monitor with HTTP 400 once the import
+    has failed. The Dell job, named by the task's JID, still reports the
+    outcome. Returns _RESET_JOB_GONE if the job no longer exists, and None
+    if the job state is unknown or cannot be read.
+    """
+    job_id = uri.rstrip('/').rsplit('/', 1)[-1]
+
+    def read_job(manager):
+        # The pinned Sushy (1d8fe9b) has no DellJobCollection.get_job, so
+        # read the job through the collection's private connector and path.
+        # Switch to get_job once the pinned Sushy provides it.
+        jobs = manager.job_collection
+        try:
+            return jobs._conn.get(
+                jobs._path.rstrip('/') + '/' + job_id).json()
+        except sushy.exceptions.ResourceNotFoundError:
+            # Deleted, for example by clear_job_queue; nothing is running.
+            return _RESET_JOB_GONE
+
+    try:
+        job = drac_utils.execute_oem_manager_method(
+            task, 'read tenant account reset job', read_job)
+    except (exception.RedfishError, sushy.exceptions.SushyError,
+            ValueError) as exc:
+        LOG.debug('Unable to read tenant account reset job %(job)s for node '
+                  '%(node)s: %(error)s',
+                  {'job': job_id, 'node': task.node.uuid, 'error': exc})
+        return None
+    if job is _RESET_JOB_GONE or job.get('JobState') in (
+            'Running', 'Completed', 'CompletedWithErrors', 'Failed',
+            'RebootFailed'):
+        return job
+    return None
+
+
+def _waiting_tenant_reset(node):
+    """Return the saved reset import if a tenant step is waiting on it."""
+    step = node.clean_step or node.service_step or node.deploy_step or {}
+    if step.get('step') in _TENANT_STEPS:
+        return node.driver_internal_info.get(_TENANT_REMOVAL_TASK)
+    return None
+
+
+def _verify_tenant_account_reset(task, slots):
+    """Raise if any slot still holds a tenant name, grants or secrets."""
+    applied = drac_utils.get_dell_attributes(task, target='iDRAC')
+    for slot in slots:
+        if _tenant_slot_reset_remains(applied, slot):
+            raise exception.RedfishError(
+                error=_('Tenant accounts remain after removal '
+                        '(slot %d)') % slot)
 
 
 def _validate_tenant_args(role_name, privileges, oem_privileges):
@@ -221,17 +454,13 @@ def _validate_tenant_args(role_name, privileges, oem_privileges):
             _('privileges must not be empty'))
 
 
-def _select_tenant_slot(current, username, stale=()):
-    """Reuse the account or choose the first free slot from 6-16.
-
-    Slots in ``stale`` hold other projects' accounts that will be removed,
-    so they count as free.
-    """
+def _select_tenant_slot(current, username):
+    """Reuse the account or choose the first free slot from 6-16."""
     for slot in _TENANT_USER_SLOTS:
         if _same_attribute(username, current.get('Users.%d.UserName' % slot)):
             return slot
     for slot in _TENANT_USER_SLOTS:
-        if slot in stale or current.get('Users.%d.UserName' % slot) == '':
+        if current.get('Users.%d.UserName' % slot) == '':
             return slot
     raise exception.InvalidParameterValue(
         _('No free tenant user slot available in slots 6-16'))
@@ -1312,44 +1541,53 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         :param oem_privileges: list of Dell OEM role privileges.
         """
         _validate_tenant_args(role_name, privileges, oem_privileges)
-        credentials = _derive_tenant_credentials(task.node)
+        if task.node.driver_internal_info.get(_TENANT_REMOVAL_TASK):
+            return self._wait_for_tenant_removal(task)
+        node = task.node
+        credentials = _derive_tenant_credentials(node)
         username = credentials['username']
         current = drac_utils.get_dell_attributes(task, target='iDRAC')
-        tenant_slots = _tenant_slots(current)
-        slot = _select_tenant_slot(current, username, tenant_slots)
-        stale = [other for other in tenant_slots
-                 if other != slot or not _same_attribute(
-                     username, current['Users.%d.UserName' % other])]
-        prefix = 'Users.%d.' % slot
-        attributes = _tenant_base_attributes(prefix)
-        if prefix + 'Role' in current:
-            use_role = True
-            attributes[prefix + 'Role'] = role_name
-        elif prefix + 'Privilege' in current:
-            use_role = False
-            attributes[prefix + 'Privilege'] = _idrac9_user_privilege(
-                privileges, oem_privileges)
+        # Work out the grant before any BMC writes.
+        if _exposes_user_attribute(current, 'Role'):
+            grant = ('Role', role_name)
+        elif _exposes_user_attribute(current, 'Privilege'):
+            grant = ('Privilege', _idrac9_user_privilege(
+                privileges, oem_privileges))
         else:
             raise exception.RedfishError(
                 error=_('Tenant account exposes neither Role nor Privilege '
                         'in Dell attributes'))
-        for stale_slot in stale:
-            _remove_tenant_account(task, stale_slot)
-        if use_role:
+        # Keep only this project's first account with no unfinished removal.
+        # Reset every other tenant slot, then configure with fresh attributes.
+        pending = node.driver_internal_info.get(_TENANT_REMOVAL_PENDING, [])
+        tenant_slots = _tenant_slots(node, current)
+        own = next((slot for slot in tenant_slots
+                    if slot not in pending and _same_attribute(
+                        username, current['Users.%d.UserName' % slot])),
+                   None)
+        stale = [slot for slot in tenant_slots if slot != own]
+        if _remove_tenant_accounts(task, stale, current):
+            return self._wait_for_tenant_removal(task)
+        if stale:
+            # Removed synchronously; select from the reset slots.
+            current = drac_utils.get_dell_attributes(task, target='iDRAC')
+        slot = _select_tenant_slot(current, username)
+        prefix = 'Users.%d.' % slot
+        attributes = _tenant_base_attributes(prefix)
+        attributes[prefix + grant[0]] = grant[1]
+        if grant[0] == 'Role':
             _configure_tenant_role(task, role_name, privileges, oem_privileges)
         _configure_user(task, slot, username, credentials['password'],
                         attributes)
         applied = drac_utils.get_dell_attributes(task, target='iDRAC')
-        expected = {'Users.%d.UserName' % s: '' for s in stale}
-        expected.update({prefix + 'UserName': username, **attributes})
+        expected = {prefix + 'UserName': username, **attributes}
         if any(not _same_attribute(value, applied.get(key))
                for key, value in expected.items()):
             raise exception.RedfishError(
                 error=_('Tenant account settings do not match readback'))
         LOG.info('Configured tenant user %(username)s in slot %(slot)d for '
-                 'node %(node)s, removing slots %(stale)s',
-                 {'username': username, 'slot': slot, 'stale': stale,
-                  'node': task.node.uuid})
+                 'node %(node)s',
+                 {'username': username, 'slot': slot, 'node': node.uuid})
 
     def get_clean_steps(self, task):
         """Enable tenant removal in automated cleaning when configured.
@@ -1376,15 +1614,155 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
 
         :param task: a TaskManager instance containing the node to act on.
         """
+        if task.node.driver_internal_info.get(_TENANT_REMOVAL_TASK):
+            return self._wait_for_tenant_removal(task)
         current = drac_utils.get_dell_attributes(task, target='iDRAC')
-        slots = _tenant_slots(current)
-        for slot in slots:
-            _remove_tenant_account(task, slot)
+        slots = _tenant_slots(task.node, current)
+        if _remove_tenant_accounts(task, slots, current):
+            return self._wait_for_tenant_removal(task)
         if slots:
-            applied = drac_utils.get_dell_attributes(task, target='iDRAC')
-            if any(applied.get('Users.%d.UserName' % slot) != ''
-                   for slot in slots):
-                raise exception.RedfishError(
-                    error=_('Tenant accounts remain after removal'))
-        LOG.info('Removed tenant user slots %(slots)s for node %(node)s',
-                 {'slots': slots, 'node': task.node.uuid})
+            LOG.info('Removed tenant user slots %(slots)s for node %(node)s',
+                     {'slots': slots, 'node': task.node.uuid})
+        else:
+            LOG.info('No tenant user accounts to remove for node %s',
+                     task.node.uuid)
+
+    def _wait_for_tenant_removal(self, task):
+        node = task.node
+        # Every wait gets the full timeout, including a retry that follows
+        # an import still running from an earlier attempt.
+        node.set_driver_internal_info(_TENANT_REMOVAL_TASK, dict(
+            node.driver_internal_info[_TENANT_REMOVAL_TASK],
+            deadline=time.time() + _TENANT_ACCOUNT_RESET_TIMEOUT))
+        # Both steps run again after the reset and rescan slots 6-16: the
+        # import may have been started by the other step for other slots.
+        deploy_utils.set_async_step_flags(
+            node, skip_current_step=False, polling=True)
+        node.save()
+        return deploy_utils.get_async_step_return_state(node)
+
+    @METRICS.timer('DracRedfishManagement._query_tenant_removal_status')
+    @periodics.node_periodic(
+        purpose='checking tenant account reset imports', spacing=15,
+        filters={'reserved': False, 'maintenance': False,
+                 'provision_state_in': _TENANT_WAIT_STATES},
+        predicate_extra_fields=['driver_internal_info'],
+        predicate=lambda n: n.driver_internal_info.get(_TENANT_REMOVAL_TASK),
+    )
+    def _query_tenant_removal_status(self, task, manager, context):
+        """Resume tenant steps after the persisted SCP import completes."""
+        self._check_tenant_removal(task)
+
+    def _check_tenant_removal(self, task):
+        node = task.node
+        info = _waiting_tenant_reset(node)
+        if not info:
+            return
+        timed_out = time.time() >= info['deadline']
+        try:
+            monitor = redfish_utils.get_task_monitor(node, info['uri'])
+        except (exception.RedfishError, sushy.exceptions.SushyError) as exc:
+            if _task_not_found(exc):
+                # The BMC deleted the finished task; the readback decides.
+                LOG.warning('Tenant account reset task %(uri)s for node '
+                            '%(node)s no longer exists, verifying the '
+                            'accounts', {'uri': info['uri'], 'node': node.uuid})
+            else:
+                job = _finished_reset_job(task, info['uri'])
+                if job is None or (job is not _RESET_JOB_GONE
+                                   and job['JobState'] == 'Running'):
+                    # The import may still be running, so keep following it.
+                    if timed_out:
+                        self._fail_tenant_removal(task, info, exc,
+                                                  import_state=(
+                                                      'unknown' if job is None
+                                                      else 'running'))
+                    else:
+                        LOG.warning('Unable to poll tenant account reset for '
+                                    'node %(node)s, will retry: %(error)s',
+                                    {'node': node.uuid, 'error': exc})
+                    return
+                if (job is not _RESET_JOB_GONE
+                        and job['JobState'] != 'Completed'):
+                    self._fail_tenant_removal(
+                        task, info, exception.RedfishError(
+                            error=_('Tenant account reset job %(job)s '
+                                    '%(state)s: %(message_id)s %(message)s')
+                            % {'job': job.get('Id'), 'state': job['JobState'],
+                               'message_id': job.get('MessageId'),
+                               'message': job.get('Message')}),
+                        import_state='finished')
+                    return
+                # The job completed or is gone; the readback decides.
+            monitor = None
+        else:
+            if monitor.is_processing:
+                if timed_out:
+                    self._fail_tenant_removal(
+                        task, info, exception.RedfishError(
+                            error=_('Tenant account reset import did not '
+                                    'complete within %d seconds')
+                            % _TENANT_ACCOUNT_RESET_TIMEOUT),
+                        import_state='running')
+                return
+        if not self._lock_tenant_reset(task, info):
+            return
+        try:
+            if monitor is not None:
+                _check_reset_task(monitor)
+            _verify_tenant_account_reset(task, info['slots'])
+        except (exception.RedfishError, sushy.exceptions.SushyError) as exc:
+            # The import has finished, so a retry submits a fresh one.
+            self._fail_tenant_removal(task, info, exc,
+                                      import_state='finished')
+            return
+        node = task.node
+        node.del_driver_internal_info(_TENANT_REMOVAL_TASK)
+        node.del_driver_internal_info(_TENANT_REMOVAL_PENDING)
+        node.save()
+        LOG.info('Reset tenant user slots %(slots)s for node %(node)s',
+                 {'slots': info['slots'], 'node': node.uuid})
+        self._set_success(task)
+
+    def _lock_tenant_reset(self, task, info):
+        """Take the exclusive lock, unless the node moved on while polling."""
+        # upgrade_lock() reloads task.node, so callers must re-read it.
+        task.upgrade_lock()
+        node = task.node
+        if (node.provision_state in _TENANT_WAIT_STATES
+                and _waiting_tenant_reset(node) == info):
+            return True
+        LOG.debug('Tenant account reset for node %s changed while polling, '
+                  'skipping', node.uuid)
+        return False
+
+    def _fail_tenant_removal(self, task, info, exc, import_state):
+        """Fail the step and decide whether a retry follows the import.
+
+        :param import_state: 'running' if the BMC reports the import as
+            running, 'unknown' if its state cannot be read, or 'finished'.
+        """
+        if not self._lock_tenant_reset(task, info):
+            return
+        node = task.node
+        error = str(exc)
+        if import_state == 'unknown':
+            failures = info.get('failures', 0) + 1
+            if failures < _TENANT_RESET_MAX_FAILURES:
+                # The import may still be running; a retry follows it.
+                node.set_driver_internal_info(_TENANT_REMOVAL_TASK,
+                                              dict(info, failures=failures))
+            else:
+                error += _('; stopped following import %(uri)s after '
+                           '%(failures)d failures') % {
+                    'uri': info['uri'], 'failures': failures}
+                # Pending markers stay, so a retry submits a fresh import.
+                node.del_driver_internal_info(_TENANT_REMOVAL_TASK)
+        elif import_state == 'finished':
+            # Pending markers stay, so a retry submits a fresh import.
+            node.del_driver_internal_info(_TENANT_REMOVAL_TASK)
+        # A running import is always followed, so a retry never submits a
+        # second one; clear_job_queue ends a stuck import.
+        node.save()
+        self._set_failed(task, 'Tenant account reset failed for node '
+                         '%s: %s' % (node.uuid, error), error)
