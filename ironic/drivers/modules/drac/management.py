@@ -20,9 +20,11 @@
 DRAC management interface
 """
 
+import hashlib
 import json
 import re
 import secrets
+import ssl
 import time
 import urllib.parse
 
@@ -100,6 +102,19 @@ _MAX_OIDC_PROVIDERS = 16
 # driver_internal_info key holding the state of an in-progress OIDC
 # registration that the periodic task polls.
 _OIDC_REGISTRATION_INFO = 'oidc_registration'
+_OIDC_WAIT_STATES = frozenset([states.CLEANWAIT, states.SERVICEWAIT])
+_OIDC_FAIL_STATES = frozenset([states.CLEANFAIL, states.SERVICEFAIL])
+# driver_internal_info key mapping a provider slot to the last successfully
+# registered certificate fingerprint and discovery URL.
+_OIDC_SSO_RECORD = 'oidc_sso_record'
+# driver_internal_info key mapping a provider slot to the last failed
+# registration attempt: certificate fingerprint, discovery URL, consecutive
+# attempt count, time and error. Cleared when the slot registers or is
+# disabled.
+_OIDC_SSO_FAILURE = 'oidc_sso_failure'
+_MAX_RECORDED_ERROR = 500
+_PEM_CERTIFICATE = re.compile(
+    r'-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----', re.DOTALL)
 
 # iDRAC9 holds the factory root administrator account in slot 2, so this step
 # must never program slots 1 or 2. SNMPv3 uses slots 3-5; configure_tenant_user
@@ -643,6 +658,103 @@ def _read_oidc_https_certificate_file():
               '%(path)s: %(error)s') % {'path': path, 'error': exc})
 
 
+def _certificate_fingerprint(pem):
+    """Return the SHA-256 hex digest of the first PEM certificate's DER.
+
+    For a bundle, only the first certificate is fingerprinted.
+
+    :raises: InvalidParameterValue if no certificate can be decoded.
+    """
+    match = _PEM_CERTIFICATE.search(pem or '')
+    try:
+        if match is None:
+            raise ValueError('no PEM certificate found')
+        der = ssl.PEM_cert_to_DER_cert(match.group(0))
+    except ValueError as exc:
+        raise exception.InvalidParameterValue(
+            _('Unable to decode PEM certificate: %(error)s') % {'error': exc})
+    return hashlib.sha256(der).hexdigest()
+
+
+def _record_oidc_failure(node, provider_index, fingerprint, discovery_url,
+                         error):
+    """Record a failed registration for a slot; the caller saves the node.
+
+    The attempt count only grows while the certificate and URL stay the same,
+    so a new CA certificate starts a fresh count.
+    """
+    failures = dict(node.driver_internal_info.get(_OIDC_SSO_FAILURE) or {})
+    slot = str(provider_index)
+    previous = failures.get(slot) or {}
+    same = (previous.get('certificate_sha256') == fingerprint
+            and previous.get('discovery_url') == discovery_url)
+    failures[slot] = {
+        'certificate_sha256': fingerprint,
+        'discovery_url': discovery_url,
+        'attempts': (previous.get('attempts') or 0) + 1 if same else 1,
+        'last_failure': int(time.time()),
+        'error': str(error)[:_MAX_RECORDED_ERROR],
+    }
+    node.set_driver_internal_info(_OIDC_SSO_FAILURE, failures)
+
+
+def _record_abandoned_oidc_registration(node, info, reason):
+    """Count a registration that ended before iDRAC reported its outcome.
+
+    The caller removes the registration state and saves the node.
+    """
+    _record_oidc_failure(node, info['provider_index'],
+                         info.get('certificate_sha256'),
+                         info.get('discovery_url'), reason)
+
+
+def _apply_oidc_config(task, provider_index, attributes, registration):
+    """Persist the registration state, then PATCH the provider slot.
+
+    :param registration: the state the periodic task polls, or None when
+        disabling the slot.
+    """
+    node = task.node
+    # A registration left by an earlier attempt of this step ended without
+    # an outcome, for example when the step failed before the cleanup
+    # periodic ran. Count it before replacing it.
+    leftover = node.driver_internal_info.get(_OIDC_REGISTRATION_INFO)
+    if leftover:
+        _record_abandoned_oidc_registration(
+            node, leftover, _('registration was superseded by a new attempt '
+                              'before it completed'))
+        node.del_driver_internal_info(_OIDC_REGISTRATION_INFO)
+    # Persist before the PATCH: the slot no longer holds what its last
+    # registration recorded, and if the conductor stops after the PATCH,
+    # the cleanup periodic finds the registration and counts it.
+    _clear_oidc_slot_state(node, provider_index, _OIDC_SSO_RECORD)
+    if registration:
+        node.set_driver_internal_info(_OIDC_REGISTRATION_INFO, registration)
+    node.save()
+    try:
+        drac_utils.set_dell_attributes(task, attributes, target='System')
+    except Exception as exc:
+        if registration:
+            node.del_driver_internal_info(_OIDC_REGISTRATION_INFO)
+            _record_oidc_failure(node, provider_index,
+                                 registration['certificate_sha256'],
+                                 registration['discovery_url'], exc)
+            node.save()
+        raise
+
+
+def _clear_oidc_slot_state(node, provider_index, key):
+    """Drop one slot from a per-slot driver_internal_info dict.
+
+    :returns: True if an entry was removed; the caller saves the node.
+    """
+    entries = dict(node.driver_internal_info.get(key) or {})
+    if entries.pop(str(provider_index), None) is None:
+        return False
+    node.set_driver_internal_info(key, entries)
+    return True
+
+
 def _merge_extra_attributes(attributes, extra_attributes):
     """Merge caller-supplied raw Dell OEM attributes over computed ones."""
     if extra_attributes is None:
@@ -940,8 +1052,8 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         :param discovery_url: the provider discovery URL.
         :param initial_access_token: initial access token for dynamic client
             registration.
-        :param https_certificate: PEM-encoded CA certificate used to validate
-            the provider.
+        :param https_certificate: PEM-encoded CA certificate used to
+            validate the provider.
         :param name: a display name for the provider entry.
         :param enable_oidc: whether to enable the provider. Default True.
         :param provider_index: which OpenIDConnectServer slot to program
@@ -1005,30 +1117,46 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
                 attributes[prefix + 'HttpsCertificate'] = https_certificate
         _merge_extra_attributes(attributes, extra_attributes)
 
+        # Track the values actually sent, including extra_attributes overrides.
+        fingerprint = None
+        certificate = attributes.get(prefix + 'HttpsCertificate')
+        if enable_oidc and certificate:
+            fingerprint = _certificate_fingerprint(certificate)
+        discovery_url = attributes.get(prefix + 'DiscoveryURL')
+
         previous_status = {}
         if enable_oidc:
             current = drac_utils.get_dell_attributes(task, target='System')
             previous_status = _parse_oidc_registration_status(
                 current.get(status_attribute))
 
-        drac_utils.set_dell_attributes(task, attributes, target='System')
+        registration = None
+        if enable_oidc:
+            registration = {
+                'provider_index': provider_index,
+                'previous_sequence': previous_status.get('Sequence'),
+                'deadline': time.time() + registration_timeout,
+                'discovery_url': discovery_url,
+                'certificate_sha256': fingerprint,
+            }
+        _apply_oidc_config(task, provider_index, attributes, registration)
+        node = task.node
 
         if not enable_oidc:
+            if _clear_oidc_slot_state(node, provider_index,
+                                      _OIDC_SSO_FAILURE):
+                node.save()
             LOG.info('Disabled OIDC provider %(index)d for node %(node)s',
                      {'index': provider_index, 'node': task.node.uuid})
             return
 
-        node = task.node
-        node.set_driver_internal_info(_OIDC_REGISTRATION_INFO, {
-            'provider_index': provider_index,
-            'previous_sequence': previous_status.get('Sequence'),
-            'deadline': time.time() + registration_timeout,
-        })
         deploy_utils.set_async_step_flags(node, skip_current_step=True,
                                           polling=True)
-        LOG.info('Configured OIDC provider %(index)d for node %(node)s; '
-                 'waiting for iDRAC to register with the provider',
-                 {'index': provider_index, 'node': node.uuid})
+        LOG.info('Configured OIDC provider %(index)d for node %(node)s with '
+                 'certificate sha256 %(fingerprint)s; waiting for iDRAC to '
+                 'register with the provider',
+                 {'index': provider_index, 'node': node.uuid,
+                  'fingerprint': fingerprint})
         return deploy_utils.get_async_step_return_state(node)
 
     @METRICS.timer('DracRedfishManagement._query_oidc_registration_status')
@@ -1036,8 +1164,7 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         purpose='checking iDRAC OIDC dynamic client registration',
         spacing=CONF.drac.query_oidc_registration_status_interval,
         filters={'reserved': False, 'maintenance': False,
-                 'provision_state_in': {states.CLEANWAIT,
-                                        states.SERVICEWAIT}},
+                 'provision_state_in': _OIDC_WAIT_STATES},
         predicate_extra_fields=['driver_internal_info'],
         predicate=lambda n: (
             n.driver_internal_info.get(_OIDC_REGISTRATION_INFO)
@@ -1052,8 +1179,7 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         purpose='cleaning up aborted iDRAC OIDC dynamic client registration',
         spacing=CONF.drac.query_oidc_registration_status_interval,
         filters={'reserved': False,
-                 'provision_state_in': {states.CLEANFAIL,
-                                        states.SERVICEFAIL}},
+                 'provision_state_in': _OIDC_FAIL_STATES},
         predicate_extra_fields=['driver_internal_info'],
         predicate=lambda n: (
             n.driver_internal_info.get(_OIDC_REGISTRATION_INFO)
@@ -1065,9 +1191,24 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         Aborting the set_oidc_config step leaves its registration state in
         driver_internal_info, and nothing is waiting on it any more.
         """
+        info = task.node.driver_internal_info.get(_OIDC_REGISTRATION_INFO)
+        # upgrade_lock() reloads task.node, so use the new object from here.
         task.upgrade_lock()
-        task.node.del_driver_internal_info(_OIDC_REGISTRATION_INFO)
-        task.node.save()
+        node = task.node
+        if (node.provision_state not in _OIDC_FAIL_STATES
+                or node.driver_internal_info.get(
+                    _OIDC_REGISTRATION_INFO) != info):
+            # A retry started a new registration while this one waited for
+            # the lock; that registration is not abandoned.
+            LOG.debug('OIDC registration for node %s changed while waiting '
+                      'for the lock, skipping cleanup', node.uuid)
+            return
+        node.del_driver_internal_info(_OIDC_REGISTRATION_INFO)
+        if info:
+            _record_abandoned_oidc_registration(
+                node, info, _('registration was aborted or the step failed '
+                              'before it completed'))
+        node.save()
 
     def _check_oidc_registration(self, task):
         """Check the progress of an iDRAC OIDC dynamic registration."""
@@ -1077,8 +1218,14 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         if current_step.get('step') != 'set_oidc_config':
             # Left over from an earlier operation; nothing is waiting on it.
             task.upgrade_lock()
-            task.node.del_driver_internal_info(_OIDC_REGISTRATION_INFO)
-            task.node.save()
+            node = task.node
+            if node.driver_internal_info.get(_OIDC_REGISTRATION_INFO) != info:
+                return
+            node.del_driver_internal_info(_OIDC_REGISTRATION_INFO)
+            _record_abandoned_oidc_registration(
+                node, info, _('registration was left by a step that ended '
+                              'before it completed'))
+            node.save()
             return
 
         provider_index = info['provider_index']
@@ -1087,7 +1234,13 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         timed_out = time.time() >= info['deadline']
         try:
             current = drac_utils.get_dell_attributes(task, target='System')
-        except exception.RedfishError as e:
+        except Exception as e:
+            # Treat any read error as transient until the deadline, so the
+            # step fails with the error instead of the callback timeout.
+            if not isinstance(e, (exception.RedfishError,
+                                  sushy.exceptions.SushyError)):
+                LOG.exception('Unexpected error reading OIDC registration '
+                              'status for node %s', node.uuid)
             if not timed_out:
                 LOG.warning('Unable to read OIDC registration status for '
                             'node %(node)s, will retry: %(error)s',
@@ -1112,7 +1265,34 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         # upgrade_lock() reloads task.node, so use the new object from here.
         task.upgrade_lock()
         node = task.node
+        step = node.clean_step or node.service_step or {}
+        if (node.provision_state not in _OIDC_WAIT_STATES
+                or step.get('step') != 'set_oidc_config'
+                or node.driver_internal_info.get(
+                    _OIDC_REGISTRATION_INFO) != info):
+            # Aborted or replaced while polling; the cleanup periodic or the
+            # newer registration owns the state now.
+            LOG.debug('OIDC registration for node %s changed while polling, '
+                      'skipping', node.uuid)
+            return
         node.del_driver_internal_info(_OIDC_REGISTRATION_INFO)
+        if result == 'success':
+            # Without a certificate sent, the certificate the iDRAC holds is
+            # unknown, so no record is written; automation sees no record
+            # rather than one that can never match.
+            if info.get('certificate_sha256'):
+                record = dict(node.driver_internal_info.get(_OIDC_SSO_RECORD)
+                              or {})
+                record[str(provider_index)] = {
+                    'certificate_sha256': info['certificate_sha256'],
+                    'discovery_url': info.get('discovery_url'),
+                }
+                node.set_driver_internal_info(_OIDC_SSO_RECORD, record)
+            _clear_oidc_slot_state(node, provider_index, _OIDC_SSO_FAILURE)
+        else:
+            _record_oidc_failure(node, provider_index,
+                                 info.get('certificate_sha256'),
+                                 info.get('discovery_url'), error)
         node.save()
         if result == 'success':
             LOG.info('iDRAC registered OIDC provider %(index)d for node '
