@@ -24,6 +24,7 @@ library so lookup tools can run it without conductor configuration.
 import argparse
 import json
 import re
+import secrets
 import uuid
 
 from ironic.common import bmc_credentials
@@ -56,6 +57,14 @@ def is_tenant_username(username):
     """Return True if username has the shape of a derived tenant account."""
     return (isinstance(username, str)
             and USERNAME_PATTERN.fullmatch(username) is not None)
+
+
+def placeholder_username():
+    """Return a random username with the tenant account shape.
+
+    Removal names blank slots with it so a failed reset stays recognisable.
+    """
+    return 't-' + secrets.token_hex(6)
 
 
 def derive_credentials(master_key, project_id):

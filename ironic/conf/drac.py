@@ -56,6 +56,13 @@ opts = [
                help=_('Number of seconds to wait between checking whether '
                       'an iDRAC has completed OpenID Connect dynamic client '
                       'registration')),
+    cfg.IntOpt('query_tenant_reset_status_interval',
+               min=1,
+               default=15,
+               help=_('Number of seconds to wait between checks of a '
+                      'running tenant account reset import on iDRAC9, '
+                      'and between cleanups of reset state left by '
+                      'failed steps.')),
     cfg.StrOpt('oidc_discovery_url',
                help=_('Default OpenID Connect provider discovery URL used by '
                       'the idrac-redfish set_oidc_config clean and service '
