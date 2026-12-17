@@ -414,8 +414,9 @@ Remove tenant access
 ~~~~~~~~~~~~~~~~~~~~
 
 ``remove_tenant_users`` takes no arguments. It disables every account in
-slots 6-16 with the ``t-`` username shape and removes it. The step fails if
-an account remains after removal.
+slots 6-16 with the ``t-`` username shape, then resets each slot so its
+username, privileges, role and password hashes are cleared. The step fails if
+any of these settings remain.
 
 On iDRAC10, the step deletes each account through the Redfish
 ``AccountService``, then verifies that the username, role and password hashes
@@ -423,8 +424,31 @@ are cleared. A deleted iDRAC10 slot keeps the ``ReadOnly`` role, which counts
 as removed only while the slot is blank and disabled with no credential
 hashes. A retry after a partial failure skips slots that are already removed.
 
-On iDRAC9, the step clears the username of each disabled account. Privileges
-and password hashes stay in the slot.
+On iDRAC9, the step resets all slots with one Server Configuration Profile
+import. The import must change a non-empty username to empty to clear leftover
+privileges and hashes, so tracked slots with blank usernames first receive a
+temporary ``t-`` username in the same PATCH that disables them. Imports use
+``NoReboot``; the step does not power on or reboot the server.
+
+The step waits asynchronously while the conductor polls the persisted import
+task every ``[drac]query_tenant_reset_status_interval`` seconds (default 15),
+including after a conductor restart. The step fails if the import fails, or is
+still running or cannot be polled after 300 seconds. If the task cannot be
+polled or no longer exists, the Dell job decides: a failed job fails the step,
+a running or unreadable job is followed until the timeout, and a completed or
+deleted job leaves the result to the account readback. Any other error while
+checking a finished import fails the step.
+
+Only one import runs at a time. Before submitting an import, the step reads the
+iDRAC job queue. If the node's last import is still unfinished, the step
+follows it instead of starting another. If any other import is unfinished, or
+the job queue cannot be read, the step fails; wait for the import to finish or
+run ``clear_job_queue``, then retry. When a step fails or times out, its task
+marker is dropped, and the node keeps the pending slots and its last import for
+the retry.
+
+After an iDRAC9 reset import, both steps run again and rescan slots 6-16, so
+cleaning also removes accounts that an interrupted configuration left behind.
 
 Unfinished removals are recorded in the node's internal state and retried by
 later removal or configuration attempts, even if the username was already
