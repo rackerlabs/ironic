@@ -1101,13 +1101,6 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
         conn.patch.assert_called_once_with(role_uri, data=settings)
         conn.post.assert_not_called()
 
-    def test_select_tenant_slot_reuses_stale_slot(self):
-        current = {'Users.%d.UserName' % slot: 'ops-%d' % slot
-                   for slot in range(6, 17)}
-        current['Users.12.UserName'] = 't-aaaaaaaaaaaa'
-        self.assertEqual(12, drac_mgmt._select_tenant_slot(
-            current, 't-bbbbbbbbbbbb', stale=[12]))
-
     @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
     @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
     @mock.patch.object(redfish_utils, 'get_system', autospec=True)
@@ -1129,8 +1122,12 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
             'Users.7.EnableSNMPv3Passphrase': 'Disabled',
             'Users.7.Privilege': 1,
         }
+        removed = {**current, 'Users.7.UserName': ''}
         get_attrs.side_effect = [
             current,
+            # Removal readback, then fresh attributes for slot selection.
+            removed,
+            removed,
             {**current, 'Users.7.UserName': self.tenant_username,
              **attributes},
         ]
@@ -1169,8 +1166,12 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
             'Users.6.EnableSNMPv3Passphrase': 'Disabled',
             'Users.6.Privilege': 1,
         }
+        removed = {**current, 'Users.9.UserName': ''}
         get_attrs.side_effect = [
             current,
+            # Removal readback, then fresh attributes for slot selection.
+            removed,
+            removed,
             {**current, **attributes, 'Users.9.UserName': ''},
         ]
         with task_manager.acquire(self.context, self.node.uuid,
@@ -1267,6 +1268,309 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
             self.assertRaisesRegex(exception.RedfishError,
                                    'Tenant accounts remain',
                                    self.management.remove_tenant_users, task)
+
+    _ACCOUNTS_URI = '/redfish/v1/AccountService/Accounts'
+
+    def _account_service(self, get_system, usernames):
+        """Fake an iDRAC10 AccountService holding ``usernames`` by slot."""
+        system = get_system.return_value
+        system.root.json = {
+            'AccountService': {'@odata.id': '/redfish/v1/AccountService'}}
+        documents = {
+            '/redfish/v1/AccountService': {
+                'Accounts': {'@odata.id': self._ACCOUNTS_URI}},
+            self._ACCOUNTS_URI: {'Members': [
+                {'@odata.id': '%s/%d' % (self._ACCOUNTS_URI, slot)}
+                for slot in usernames]},
+        }
+        for slot, username in usernames.items():
+            documents['%s/%d' % (self._ACCOUNTS_URI, slot)] = {
+                'Id': str(slot), 'UserName': username}
+        system._conn.reset_mock()
+        system._conn.get.side_effect = lambda uri: mock.Mock(
+            json=mock.Mock(return_value=documents[uri]))
+        return system._conn
+
+    @staticmethod
+    def _deleted_idrac10_slot(slot):
+        """Attributes of a slot after DELETE on iDRAC10 1.30.65.51."""
+        prefix = 'Users.%d.' % slot
+        return {prefix + 'UserName': '', prefix + 'Enable': 'Disabled',
+                prefix + 'Role': 'ReadOnly', prefix + 'IPMIKey': '',
+                prefix + 'SHA256Password': '',
+                prefix + 'SHA256PasswordSalt': ''}
+
+    def test_tenant_slot_reset_remains_idrac10_readonly(self):
+        deleted = self._deleted_idrac10_slot(6)
+        self.assertFalse(drac_mgmt._tenant_slot_reset_remains(deleted, 6))
+        # ReadOnly counts as unused only for a blank, disabled slot.
+        for key, value in (('UserName', 't-aaaaaaaaaaaa'),
+                           ('Enable', 'Enabled'), ('Role', 'Operator'),
+                           ('IPMIKey', 'key'), ('SHA256Password', 'hash')):
+            with self.subTest(key=key):
+                self.assertTrue(drac_mgmt._tenant_slot_reset_remains(
+                    {**deleted, 'Users.6.' + key: value}, 6))
+
+    @mock.patch.object(drac_utils, 'execute_oem_manager_method', autospec=True)
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_remove_tenant_users_idrac10_deletes_accounts(
+            self, get_system, set_attrs, get_attrs, execute):
+        conn = self._account_service(
+            get_system, {6: 't-aaaaaaaaaaaa', 7: 'ops', 8: ''})
+        # Slot 8 is blank but still pending from an earlier attempt.
+        self.node.set_driver_internal_info(
+            drac_mgmt._TENANT_REMOVAL_PENDING, [8])
+        self.node.save()
+        current = {'Users.6.UserName': 't-aaaaaaaaaaaa',
+                   'Users.6.Enable': 'Enabled', 'Users.6.Role': 'Tenant',
+                   'Users.6.SHA256Password': 'hash',
+                   'Users.7.UserName': 'ops', 'Users.7.Enable': 'Enabled',
+                   'Users.7.Role': 'Administrator',
+                   'Users.8.UserName': '', 'Users.8.Enable': 'Disabled',
+                   'Users.8.Role': 'Tenant', 'Users.8.SHA256Password': 'hash'}
+
+        def delete(uri):
+            slot = int(uri.rsplit('/', 1)[-1])
+            current.update(self._deleted_idrac10_slot(slot))
+
+        conn.delete.side_effect = delete
+        get_attrs.side_effect = lambda *args, **kwargs: dict(current)
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.assertIsNone(self.management.remove_tenant_users(task))
+        # Only named accounts are disabled before deletion.
+        set_attrs.assert_called_once_with(
+            mock.ANY, {'Users.6.Enable': 'Disabled'}, target='iDRAC')
+        self.assertEqual(
+            [mock.call('%s/6' % self._ACCOUNTS_URI),
+             mock.call('%s/8' % self._ACCOUNTS_URI)],
+            conn.delete.call_args_list)
+        execute.assert_not_called()
+        self.assertEqual('ops', current['Users.7.UserName'])
+        self.assertEqual('Administrator', current['Users.7.Role'])
+        self.node.refresh()
+        self.assertNotIn(drac_mgmt._TENANT_REMOVAL_PENDING,
+                         self.node.driver_internal_info)
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_remove_tenant_users_idrac10_retry_skips_deleted_slots(
+            self, get_system, set_attrs, get_attrs):
+        # An earlier attempt deleted slot 6, then failed on slot 7.
+        conn = self._account_service(
+            get_system, {6: '', 7: 't-bbbbbbbbbbbb'})
+        self.node.set_driver_internal_info(
+            drac_mgmt._TENANT_REMOVAL_PENDING, [6, 7])
+        self.node.save()
+        current = {**self._deleted_idrac10_slot(6),
+                   'Users.7.UserName': 't-bbbbbbbbbbbb',
+                   'Users.7.Enable': 'Enabled', 'Users.7.Role': 'Tenant'}
+        conn.delete.side_effect = (
+            lambda uri: current.update(self._deleted_idrac10_slot(7)))
+        get_attrs.side_effect = lambda *args, **kwargs: dict(current)
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.assertIsNone(self.management.remove_tenant_users(task))
+        set_attrs.assert_called_once_with(
+            mock.ANY, {'Users.7.Enable': 'Disabled'}, target='iDRAC')
+        conn.delete.assert_called_once_with('%s/7' % self._ACCOUNTS_URI)
+        self.node.refresh()
+        self.assertNotIn(drac_mgmt._TENANT_REMOVAL_PENDING,
+                         self.node.driver_internal_info)
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_remove_tenant_users_idrac10_failures(
+            self, get_system, set_attrs, get_attrs):
+        named = {'Users.6.UserName': 't-aaaaaaaaaaaa',
+                 'Users.6.Enable': 'Enabled', 'Users.6.Role': 'Tenant'}
+        deleted = self._deleted_idrac10_slot(6)
+        for case, account, readback in (
+                ('username', 't-aaaaaaaaaaaa',
+                 {'Users.6.UserName': 't-aaaaaaaaaaaa'}),
+                ('enabled', 't-aaaaaaaaaaaa', {'Users.6.Enable': 'Enabled'}),
+                ('hash', 't-aaaaaaaaaaaa',
+                 {'Users.6.SHA256Password': 'hash'}),
+                # The account changed owner after the attributes were read.
+                ('not_tenant', 'ops', {})):
+            with self.subTest(case=case):
+                self.node.refresh()
+                self.node.del_driver_internal_info(
+                    drac_mgmt._TENANT_REMOVAL_PENDING)
+                self.node.save()
+                conn = self._account_service(get_system, {6: account})
+                get_attrs.side_effect = [dict(named),
+                                         {**deleted, **readback}]
+                with task_manager.acquire(self.context, self.node.uuid,
+                                          shared=False) as task:
+                    self.assertRaises(exception.RedfishError,
+                                      self.management.remove_tenant_users,
+                                      task)
+                if case == 'not_tenant':
+                    conn.delete.assert_not_called()
+                else:
+                    conn.delete.assert_called_once_with(
+                        '%s/6' % self._ACCOUNTS_URI)
+                self.node.refresh()
+                self.assertEqual([6], self.node.driver_internal_info[
+                    drac_mgmt._TENANT_REMOVAL_PENDING])
+
+    @mock.patch.object(drac_mgmt, '_configure_tenant_role', autospec=True)
+    @mock.patch.object(drac_utils, 'execute_oem_manager_method', autospec=True)
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_system', autospec=True)
+    def test_configure_tenant_user_idrac10_deletes_other_project(
+            self, get_system, set_attrs, get_attrs, execute, configure_role):
+        self._tenant_credentials()
+        conn = self._account_service(get_system, {6: 't-aaaaaaaaaaaa'})
+        current = {'Users.6.UserName': 't-aaaaaaaaaaaa',
+                   'Users.6.Enable': 'Enabled', 'Users.6.Role': 'Tenant'}
+        conn.delete.side_effect = (
+            lambda uri: current.update(self._deleted_idrac10_slot(6)))
+        set_attrs.side_effect = (
+            lambda actual_task, values, target: current.update(values))
+        get_attrs.side_effect = lambda *args, **kwargs: dict(current)
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            # The slot is deleted and reconfigured in the same call.
+            self.assertIsNone(self.management.configure_tenant_user(
+                task, 'Tenant', ['Login'], []))
+        conn.delete.assert_called_once_with('%s/6' % self._ACCOUNTS_URI)
+        execute.assert_not_called()
+        configure_role.assert_called_once_with(
+            mock.ANY, 'Tenant', ['Login'], [])
+        self.assertEqual(self.tenant_username, current['Users.6.UserName'])
+        self.assertEqual('Tenant', current['Users.6.Role'])
+        self.assertEqual('Enabled', current['Users.6.Enable'])
+        self.node.refresh()
+        self.assertNotIn(drac_mgmt._TENANT_REMOVAL_PENDING,
+                         self.node.driver_internal_info)
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    @mock.patch.object(drac_mgmt, '_configure_user', autospec=True)
+    def test_configure_tenant_user_retries_pending_selected_slot(
+            self, configure_user, set_attrs, get_attrs):
+        self._tenant_credentials()
+        attributes = drac_mgmt._tenant_base_attributes('Users.6.')
+        attributes['Users.6.Privilege'] = 1
+        # An earlier removal may fail before or after clearing the
+        # username. Even an account matching this project finishes its
+        # pending removal before the slot is configured again.
+        for username in (self.tenant_username, ''):
+            with self.subTest(username=username):
+                self.node.refresh()
+                self.node.set_driver_internal_info(
+                    drac_mgmt._TENANT_REMOVAL_PENDING, [6])
+                self.node.save()
+                set_attrs.reset_mock()
+                configure_user.reset_mock()
+                partial = {'Users.6.UserName': username,
+                           'Users.6.Enable': 'Disabled',
+                           'Users.6.Privilege': 511}
+                removed = {**partial, 'Users.6.UserName': ''}
+                get_attrs.side_effect = [
+                    partial, removed, removed,
+                    {'Users.6.UserName': self.tenant_username,
+                     **attributes}]
+                with task_manager.acquire(
+                        self.context, self.node.uuid, shared=False) as task:
+                    self.management.configure_tenant_user(
+                        task, role_name='Tenant', privileges=['Login'],
+                        oem_privileges=[])
+                if username:
+                    self.assertEqual([
+                        mock.call(mock.ANY, {'Users.6.Enable': 'Disabled'},
+                                  target='iDRAC'),
+                        mock.call(mock.ANY, {'Users.6.UserName': ''},
+                                  target='iDRAC')],
+                        set_attrs.call_args_list)
+                else:
+                    # A cleared slot is not written again.
+                    set_attrs.assert_not_called()
+                configure_user.assert_called_once_with(
+                    mock.ANY, 6, self.tenant_username, self.tenant_password,
+                    attributes)
+                self.node.refresh()
+                self.assertNotIn(drac_mgmt._TENANT_REMOVAL_PENDING,
+                                 self.node.driver_internal_info)
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    def test_remove_tenant_users_keeps_pending_on_failure(
+            self, set_attrs, get_attrs):
+        current = {'Users.8.UserName': 't-aaaaaaaaaaaa'}
+        get_attrs.side_effect = [current, current]
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.assertRaisesRegex(exception.RedfishError,
+                                   'Tenant accounts remain',
+                                   self.management.remove_tenant_users, task)
+        self.node.refresh()
+        self.assertEqual([8], self.node.driver_internal_info[
+            drac_mgmt._TENANT_REMOVAL_PENDING])
+
+    @mock.patch.object(drac_mgmt.LOG, 'warning', autospec=True)
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    def test_pending_tenant_removal_preserves_operator_account(
+            self, set_attrs, get_attrs, warning):
+        self.node.set_driver_internal_info(
+            drac_mgmt._TENANT_REMOVAL_PENDING, [8])
+        self.node.save()
+        get_attrs.return_value = {'Users.8.UserName': 'operator'}
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.management.remove_tenant_users(task)
+            self.management.remove_tenant_users(task)
+        set_attrs.assert_not_called()
+        warning.assert_called_once()
+        self.node.refresh()
+        self.assertNotIn(drac_mgmt._TENANT_REMOVAL_PENDING,
+                         self.node.driver_internal_info)
+
+    @mock.patch.object(drac_mgmt, '_configure_user', autospec=True)
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    def test_configure_tenant_user_discards_reassigned_pending_slot(
+            self, set_attrs, get_attrs, configure_user):
+        self._tenant_credentials()
+        self.node.set_driver_internal_info(
+            drac_mgmt._TENANT_REMOVAL_PENDING, [8])
+        self.node.save()
+        attributes = drac_mgmt._tenant_base_attributes('Users.6.')
+        attributes['Users.6.Privilege'] = 1
+        get_attrs.side_effect = [
+            {'Users.6.UserName': '', 'Users.6.Privilege': 0,
+             'Users.8.UserName': 'ops'},
+            {'Users.6.UserName': self.tenant_username, **attributes},
+        ]
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            self.management.configure_tenant_user(
+                task, role_name='Tenant', privileges=['Login'],
+                oem_privileges=[])
+            configure_user.assert_called_once_with(
+                task, 6, self.tenant_username, self.tenant_password,
+                attributes)
+        set_attrs.assert_not_called()
+        self.node.refresh()
+        self.assertNotIn(drac_mgmt._TENANT_REMOVAL_PENDING,
+                         self.node.driver_internal_info)
+
+    def test_tenant_slots_skips_non_tenant_pending_slot(self):
+        self.node.set_driver_internal_info(
+            drac_mgmt._TENANT_REMOVAL_PENDING, [8, 9])
+        self.assertEqual([9], drac_mgmt._tenant_slots(
+            self.node, {'Users.8.UserName': 'ops', 'Users.9.UserName': ''}))
+        # The marker is only rewritten when the next removal is recorded.
+        self.assertEqual([8, 9], self.node.driver_internal_info[
+            drac_mgmt._TENANT_REMOVAL_PENDING])
 
     def test_same_attribute(self):
         same = drac_mgmt._same_attribute

@@ -122,6 +122,14 @@ _TENANT_USER_SLOTS = range(6, _MAX_IDRAC_USER_SLOT + 1)
 # Revoke tenant access before erase_devices_metadata (99).
 _REMOVE_TENANT_USERS_PRIORITY = 100
 
+# Per-user attribute name endings that hold credential material.
+_TENANT_SECRET_SUFFIXES = ('Key', 'PasswordSalt', 'SHA256Password')
+# iDRAC10 Role values of an unused account (lower case). Deleting an
+# account on iDRAC10 1.30 restores ReadOnly. Only checked once the slot
+# is blank and disabled, so a named or enabled ReadOnly account remains.
+_EMPTY_ROLES = ('', 'none', 'readonly')
+_TENANT_REMOVAL_PENDING = 'tenant_user_removal_pending'
+
 # iDRAC9 per-user privilege bits (iDRAC.Users.Privilege). ConfigureSelf has
 # no independently configurable bit in this interface.
 _IDRAC9_PRIVILEGES = {
@@ -179,21 +187,153 @@ def _derive_tenant_credentials(node):
         raise exception.InvalidParameterValue(str(exc)) from None
 
 
-def _tenant_slots(current):
-    """Return slots 6-16 holding an account with a derived tenant username."""
-    return [slot for slot in _TENANT_USER_SLOTS
-            if tenant_user.is_tenant_username(
-                current.get('Users.%d.UserName' % slot))]
+def _tenant_slots(node, current):
+    """Find tenant accounts, including slots with an unfinished removal.
+
+    A pending slot that now holds a non-tenant account is skipped; its
+    marker is dropped when the next removal is recorded.
+    """
+    slots = {slot for slot in _TENANT_USER_SLOTS
+             if tenant_user.is_tenant_username(
+                 current.get('Users.%d.UserName' % slot))}
+    for slot in node.driver_internal_info.get(_TENANT_REMOVAL_PENDING, []):
+        username = current.get('Users.%d.UserName' % slot)
+        if username != '' and not tenant_user.is_tenant_username(username):
+            LOG.warning('Dropping pending tenant removal for slot %(slot)d '
+                        'on node %(node)s: it no longer contains a tenant '
+                        'account or an empty username',
+                        {'slot': slot, 'node': node.uuid})
+            continue
+        slots.add(slot)
+    return sorted(slots)
 
 
-def _remove_tenant_account(task, slot):
-    """Disable, then delete, the account in a tenant slot."""
+def _tenant_slot_reset_remains(applied, slot):
+    """Whether a slot still holds a tenant name, grants or secrets."""
     prefix = 'Users.%d.' % slot
-    # Disable first so a failed delete never leaves a usable account.
-    drac_utils.set_dell_attributes(task, {prefix + 'Enable': 'Disabled'},
-                                   target='iDRAC')
-    drac_utils.set_dell_attributes(task, {prefix + 'UserName': ''},
-                                   target='iDRAC')
+    if (applied.get(prefix + 'UserName') != ''
+            or applied.get(prefix + 'Enable') != 'Disabled'
+            or not _same_attribute(0, applied.get(prefix + 'Privilege', 0))):
+        return True
+    # iDRAC10 grants access through Role, not Privilege.
+    role = applied.get(prefix + 'Role')
+    if role is not None and role.lower() not in _EMPTY_ROLES:
+        return True
+    # Any non-empty value fails the check, including a masked placeholder:
+    # a leftover credential must never be reported as removed.
+    return any(value for key, value in applied.items()
+               if key.startswith(prefix)
+               and key.endswith(_TENANT_SECRET_SUFFIXES))
+
+
+def _exposes_user_attribute(current, name):
+    """Whether Dell attributes expose a per-user attribute in slots 6-16."""
+    return any('Users.%d.%s' % (slot, name) in current
+               for slot in _TENANT_USER_SLOTS)
+
+
+def _delete_tenant_accounts(task, slots, current):
+    """Disable, then delete tenant accounts through AccountService.
+
+    iDRAC10 rejects the SCP reset (SYS067), but a Redfish DELETE resets
+    the slot to its unused defaults synchronously.
+    """
+    disable = {'Users.%d.Enable' % slot: 'Disabled' for slot in slots
+               if current.get('Users.%d.UserName' % slot) != ''}
+    if disable:
+        drac_utils.set_dell_attributes(task, disable, target='iDRAC')
+    system = redfish_utils.get_system(task.node)
+    conn = system._conn
+    try:
+        service_uri = system.root.json['AccountService']['@odata.id']
+        accounts_uri = conn.get(service_uri).json()['Accounts']['@odata.id']
+        members = {member['@odata.id'].rstrip('/').rsplit('/', 1)[-1]:
+                   member['@odata.id']
+                   for member in conn.get(accounts_uri).json()['Members']}
+        for slot in slots:
+            if not _tenant_slot_reset_remains(current, slot):
+                # Deleted by an earlier, partly failed attempt; firmware
+                # may reject a DELETE of an unused account.
+                continue
+            uri = members[str(slot)]
+            account = conn.get(uri).json()
+            username = account.get('UserName')
+            # Recheck ownership right before the delete.
+            if (account.get('Id') != str(slot)
+                    or (username != ''
+                        and not tenant_user.is_tenant_username(username))):
+                raise exception.RedfishError(
+                    error=_('Account %s is not a tenant account') % uri)
+            conn.delete(uri)
+    except (sushy.exceptions.SushyError, KeyError, ValueError) as exc:
+        raise exception.RedfishError(
+            error=_('Failed to delete tenant accounts for node %(node)s: '
+                    '%(error)s') % {'node': task.node.uuid,
+                                    'error': str(exc)}) from None
+
+
+def _clear_tenant_usernames(task, slots, current):
+    """Disable, then clear the username of tenant accounts.
+
+    Used where no full reset is available. Privileges and password hashes
+    stay in the slot; only the username is verified.
+    """
+    for slot in slots:
+        prefix = 'Users.%d.' % slot
+        if current.get(prefix + 'UserName') == '':
+            # Already cleared by an earlier, partly failed attempt.
+            continue
+        # Disable first so a failed clear never leaves a usable account.
+        drac_utils.set_dell_attributes(task, {prefix + 'Enable': 'Disabled'},
+                                       target='iDRAC')
+        drac_utils.set_dell_attributes(task, {prefix + 'UserName': ''},
+                                       target='iDRAC')
+    applied = drac_utils.get_dell_attributes(task, target='iDRAC')
+    for slot in slots:
+        if applied.get('Users.%d.UserName' % slot) != '':
+            raise exception.RedfishError(
+                error=_('Tenant accounts remain after removal '
+                        '(slot %d)') % slot)
+
+
+def _remove_tenant_accounts(task, slots, current):
+    """Remove tenant accounts and verify the result.
+
+    On iDRAC10 (per-user Role), delete the accounts and verify that the
+    name, grants and credentials are reset. On iDRAC9, disable the
+    accounts and clear their usernames. Slots stay pending until the
+    removal is verified. ``slots`` must include every pending slot that
+    still needs removal.
+    """
+    node = task.node
+    if not slots:
+        # Discard markers of slots that _tenant_slots dropped.
+        if _TENANT_REMOVAL_PENDING in node.driver_internal_info:
+            node.del_driver_internal_info(_TENANT_REMOVAL_PENDING)
+            node.save()
+        return
+    if node.driver_internal_info.get(_TENANT_REMOVAL_PENDING) != slots:
+        # Persist before BMC writes: a partial removal can erase the
+        # username used to identify this account on the next retry.
+        node.set_driver_internal_info(_TENANT_REMOVAL_PENDING, slots)
+        node.save()
+    if _exposes_user_attribute(current, 'Role'):
+        _delete_tenant_accounts(task, slots, current)
+        _verify_tenant_account_reset(task, slots)
+    else:
+        _clear_tenant_usernames(task, slots, current)
+    node.del_driver_internal_info(_TENANT_REMOVAL_PENDING)
+    node.save()
+
+
+def _verify_tenant_account_reset(task, slots):
+    """Raise if any slot still holds a tenant name, grants or secrets."""
+    applied = drac_utils.get_dell_attributes(task, target='iDRAC')
+    for slot in slots:
+        if _tenant_slot_reset_remains(applied, slot):
+            raise exception.RedfishError(
+                error=_('Tenant accounts remain after removal '
+                        '(slot %d)') % slot)
 
 
 def _validate_tenant_args(role_name, privileges, oem_privileges):
@@ -221,17 +361,13 @@ def _validate_tenant_args(role_name, privileges, oem_privileges):
             _('privileges must not be empty'))
 
 
-def _select_tenant_slot(current, username, stale=()):
-    """Reuse the account or choose the first free slot from 6-16.
-
-    Slots in ``stale`` hold other projects' accounts that will be removed,
-    so they count as free.
-    """
+def _select_tenant_slot(current, username):
+    """Reuse the account or choose the first free slot from 6-16."""
     for slot in _TENANT_USER_SLOTS:
         if _same_attribute(username, current.get('Users.%d.UserName' % slot)):
             return slot
     for slot in _TENANT_USER_SLOTS:
-        if slot in stale or current.get('Users.%d.UserName' % slot) == '':
+        if current.get('Users.%d.UserName' % slot) == '':
             return slot
     raise exception.InvalidParameterValue(
         _('No free tenant user slot available in slots 6-16'))
@@ -1312,44 +1448,51 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         :param oem_privileges: list of Dell OEM role privileges.
         """
         _validate_tenant_args(role_name, privileges, oem_privileges)
-        credentials = _derive_tenant_credentials(task.node)
+        node = task.node
+        credentials = _derive_tenant_credentials(node)
         username = credentials['username']
         current = drac_utils.get_dell_attributes(task, target='iDRAC')
-        tenant_slots = _tenant_slots(current)
-        slot = _select_tenant_slot(current, username, tenant_slots)
-        stale = [other for other in tenant_slots
-                 if other != slot or not _same_attribute(
-                     username, current['Users.%d.UserName' % other])]
-        prefix = 'Users.%d.' % slot
-        attributes = _tenant_base_attributes(prefix)
-        if prefix + 'Role' in current:
-            use_role = True
-            attributes[prefix + 'Role'] = role_name
-        elif prefix + 'Privilege' in current:
-            use_role = False
-            attributes[prefix + 'Privilege'] = _idrac9_user_privilege(
-                privileges, oem_privileges)
+        # Work out the grant before any BMC writes.
+        if _exposes_user_attribute(current, 'Role'):
+            grant = ('Role', role_name)
+        elif _exposes_user_attribute(current, 'Privilege'):
+            grant = ('Privilege', _idrac9_user_privilege(
+                privileges, oem_privileges))
         else:
             raise exception.RedfishError(
                 error=_('Tenant account exposes neither Role nor Privilege '
                         'in Dell attributes'))
-        for stale_slot in stale:
-            _remove_tenant_account(task, stale_slot)
-        if use_role:
+        # Keep only this project's first account with no unfinished removal.
+        # Remove every other tenant slot, then configure with fresh
+        # attributes.
+        pending = node.driver_internal_info.get(_TENANT_REMOVAL_PENDING, [])
+        tenant_slots = _tenant_slots(node, current)
+        own = next((slot for slot in tenant_slots
+                    if slot not in pending and _same_attribute(
+                        username, current['Users.%d.UserName' % slot])),
+                   None)
+        stale = [slot for slot in tenant_slots if slot != own]
+        _remove_tenant_accounts(task, stale, current)
+        if stale:
+            # Select from the removed slots.
+            current = drac_utils.get_dell_attributes(task, target='iDRAC')
+        slot = _select_tenant_slot(current, username)
+        prefix = 'Users.%d.' % slot
+        attributes = _tenant_base_attributes(prefix)
+        attributes[prefix + grant[0]] = grant[1]
+        if grant[0] == 'Role':
             _configure_tenant_role(task, role_name, privileges, oem_privileges)
         _configure_user(task, slot, username, credentials['password'],
                         attributes)
         applied = drac_utils.get_dell_attributes(task, target='iDRAC')
-        expected = {'Users.%d.UserName' % s: '' for s in stale}
-        expected.update({prefix + 'UserName': username, **attributes})
+        expected = {prefix + 'UserName': username, **attributes}
         if any(not _same_attribute(value, applied.get(key))
                for key, value in expected.items()):
             raise exception.RedfishError(
                 error=_('Tenant account settings do not match readback'))
         LOG.info('Configured tenant user %(username)s in slot %(slot)d for '
-                 'node %(node)s, removing slots %(stale)s',
-                 {'username': username, 'slot': slot, 'stale': stale,
-                  'node': task.node.uuid})
+                 'node %(node)s',
+                 {'username': username, 'slot': slot, 'node': node.uuid})
 
     def get_clean_steps(self, task):
         """Enable tenant removal in automated cleaning when configured.
@@ -1377,14 +1520,11 @@ class DracRedfishManagement(redfish_management.RedfishManagement):
         :param task: a TaskManager instance containing the node to act on.
         """
         current = drac_utils.get_dell_attributes(task, target='iDRAC')
-        slots = _tenant_slots(current)
-        for slot in slots:
-            _remove_tenant_account(task, slot)
+        slots = _tenant_slots(task.node, current)
+        _remove_tenant_accounts(task, slots, current)
         if slots:
-            applied = drac_utils.get_dell_attributes(task, target='iDRAC')
-            if any(applied.get('Users.%d.UserName' % slot) != ''
-                   for slot in slots):
-                raise exception.RedfishError(
-                    error=_('Tenant accounts remain after removal'))
-        LOG.info('Removed tenant user slots %(slots)s for node %(node)s',
-                 {'slots': slots, 'node': task.node.uuid})
+            LOG.info('Removed tenant user slots %(slots)s for node %(node)s',
+                     {'slots': slots, 'node': task.node.uuid})
+        else:
+            LOG.info('No tenant user accounts to remove for node %s',
+                     task.node.uuid)
