@@ -413,13 +413,31 @@ IPMI, SOL and SNMP access are disabled for the tenant account.
 Remove tenant access
 ~~~~~~~~~~~~~~~~~~~~
 
-``remove_tenant_users`` takes no arguments. It disables and deletes every
-account in slots 6-16 with the ``t-`` username shape. When
-``[drac]tenant_master_key_file`` is set, it runs in priority-based automated
-cleaning with priority 100, before ``erase_devices_metadata`` (99), so tenant
-access is removed whenever a node is cleaned, for example after its instance
-is deleted. Priority-based automated cleaning always boots the ramdisk, even
-when every enabled step is out-of-band. Use
+``remove_tenant_users`` takes no arguments. It disables every account in
+slots 6-16 with the ``t-`` username shape and removes it. The step fails if
+an account remains after removal.
+
+On iDRAC10, the step deletes each account through the Redfish
+``AccountService``, then verifies that the username, role and password hashes
+are cleared. A deleted iDRAC10 slot keeps the ``ReadOnly`` role, which counts
+as removed only while the slot is blank and disabled with no credential
+hashes. A retry after a partial failure skips slots that are already removed.
+
+On iDRAC9, the step clears the username of each disabled account. Privileges
+and password hashes stay in the slot.
+
+Unfinished removals are recorded in the node's internal state and retried by
+later removal or configuration attempts, even if the username was already
+cleared. If a tracked slot now holds a non-tenant account, its marker is
+dropped with a warning and the account is left untouched. Configuration
+removes other tenant accounts first, then selects the slot from fresh
+attributes.
+
+When ``[drac]tenant_master_key_file`` is set, the step runs in priority-based
+automated cleaning with priority 100, before ``erase_devices_metadata`` (99),
+so tenant access is removed whenever a node is cleaned, for example after its
+instance is deleted. Priority-based automated cleaning always boots the
+ramdisk, even when every enabled step is out-of-band. Use
 ``[conductor]clean_step_priority_override`` to change the priority, or set it
 to ``0`` to disable the step:
 
