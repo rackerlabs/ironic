@@ -247,6 +247,14 @@ without a reboot. They can be run individually or bundled into a runbook:
   ``[drac]oidc_https_certificate_file`` is unset (the default) or empty, no
   certificate is sent to the iDRAC.
 
+Use a CA certificate of the discovery host as ``https_certificate`` (or in
+``[drac]oidc_https_certificate_file``), rather than its rotating leaf
+certificate. The root of its verified chain is the most stable choice: leaf
+renewal, including a change of intermediate under the same root, then requires
+no iDRAC reconfiguration. A change of the certificate you configured still
+requires updating the provider.
+An existing provider can be configured directly without first clearing it.
+
 Every step also accepts an ``extra_attributes`` argument -- a dictionary of
 raw Dell OEM attribute name/value pairs merged into the PATCH -- so that
 attribute names that differ between iDRAC firmware versions can be supplied
@@ -277,7 +285,24 @@ A runbook that configures OIDC must run the steps in this order:
    ``[drac]query_oidc_registration_status_interval`` seconds. The step
    succeeds once iDRAC reports a successful registration response with HTTP
    status 201, and fails if iDRAC reports a failure or
-   ``registration_timeout`` expires.
+   ``registration_timeout`` expires. After successful registration, the driver
+   records the SHA-256 fingerprint of the certificate sent and the discovery
+   URL in ``driver_internal_info['oidc_sso_record']``, keyed by provider slot.
+   For a certificate bundle, the fingerprint is of its first certificate. If
+   no certificate was sent, no record is written, because the certificate the
+   iDRAC already holds is unknown. Reconfiguring or disabling that slot
+   removes its previous record before the iDRAC is changed. A failed or
+   aborted registration does not publish a success record.
+   A failed, timed out or aborted registration, or a rejected configuration
+   request, is recorded in ``driver_internal_info['oidc_sso_failure']``, keyed
+   by provider slot, with the certificate fingerprint, discovery URL, the
+   number of consecutive attempts with that same certificate and URL, the time
+   of the last failure and the error. A registration that ended without an
+   outcome also counts, for example when a new attempt replaces it or the
+   conductor stopped during the step. A different certificate or URL starts the
+   count again. A successful registration, or a successful disable of the
+   slot, removes it. External automation can use the record to back off nodes
+   that keep failing.
 
 .. warning::
    Do not put ``initial_access_token`` in a runbook. Runbooks and node step
