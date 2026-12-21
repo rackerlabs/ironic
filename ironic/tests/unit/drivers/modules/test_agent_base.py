@@ -1174,7 +1174,7 @@ class ContinueCleaningTest(AgentDeployMixinBaseTest):
                        autospec=True)
     def _test_continue_cleaning_clean_version_mismatch(
             self, status_mock, refresh_steps_mock, clean_mock, steps_mock,
-            manual=False):
+            manual=False, manual_from_available=False):
         status_mock.return_value = [{
             'command_status': 'CLEAN_VERSION_MISMATCH',
             'command_name': 'execute_clean_step',
@@ -1182,6 +1182,11 @@ class ContinueCleaningTest(AgentDeployMixinBaseTest):
         tgt_prov_state = states.MANAGEABLE if manual else states.AVAILABLE
         self.node.provision_state = states.CLEANWAIT
         self.node.target_provision_state = tgt_prov_state
+        if manual_from_available:
+            # The target provision state is AVAILABLE, as for automated
+            # cleaning, so the flag tells them apart.
+            self.node.set_driver_internal_info('manual_cleaning', True)
+            manual = True
         self.node.save()
         with task_manager.acquire(self.context, self.node.uuid,
                                   shared=False) as task:
@@ -1202,6 +1207,11 @@ class ContinueCleaningTest(AgentDeployMixinBaseTest):
 
     def test_continue_cleaning_manual_clean_version_mismatch(self):
         self._test_continue_cleaning_clean_version_mismatch(manual=True)
+
+    def test_continue_cleaning_manual_from_available_version_mismatch(self):
+        # Manual cleaning must not be restarted, wherever it was started from
+        self._test_continue_cleaning_clean_version_mismatch(
+            manual_from_available=True)
 
     @mock.patch.object(manager_utils, 'cleaning_error_handler', autospec=True)
     @mock.patch.object(conductor_steps, 'set_node_cleaning_steps',

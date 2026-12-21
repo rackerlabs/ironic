@@ -562,7 +562,7 @@ class HeartbeatMixin(object):
             node.touch_provisioning()
             if not node.clean_step:
                 kind = ('manual'
-                        if node.target_provision_state == states.MANAGEABLE
+                        if manager_utils.is_manual_cleaning(node)
                         else 'automated')
                 LOG.debug('Node %s just booted to start %s cleaning',
                           node.uuid, kind)
@@ -995,9 +995,7 @@ class AgentBaseMixin(object):
 
     def _process_version_mismatch(self, task, step_type):
         node = task.node
-        # For manual clean, the target provision state is MANAGEABLE, whereas
-        # for automated cleaning, it is (the default) AVAILABLE.
-        manual_clean = node.target_provision_state == states.MANAGEABLE
+        manual_clean = manager_utils.is_manual_cleaning(node)
 
         # Cache the new clean steps (and 'hardware_manager_version')
         try:

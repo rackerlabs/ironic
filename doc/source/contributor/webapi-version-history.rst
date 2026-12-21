@@ -2,6 +2,15 @@
 REST API Version History
 ========================
 
+1.116 (Indri)
+-------------
+
+The ``clean`` provision state verb (manual cleaning) can be used on nodes in
+the ``available`` state, in addition to ``manageable``. Such a node returns to
+``available`` once cleaning completes, or moves to ``clean failed`` if it
+fails. With an older microversion, a request to clean an ``available`` node is
+rejected with HTTP 406.
+
 1.115 (Hibiscus)
 ----------------
 

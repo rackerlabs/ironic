@@ -132,6 +132,9 @@ available (stable state)
     using the ``active`` or ``deploy`` verbs.
   * ``manageable`` by setting the node's provision state using the ``manage``
     verb.
+  * ``available`` (through ``cleaning``) by setting the node's provision
+    state using the ``clean`` verb, to manually clean the node, starting with
+    API version 1.116.
 
 deploying
   Nodes in ``deploying`` are being prepared to run a workload on them. This

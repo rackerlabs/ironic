@@ -463,6 +463,12 @@ detailed documentation of the Ironic State Machine is available
 .. versionadded:: 1.95
    Added the ability to set/unset ``disable_power_off`` on a node.
 
+.. versionadded:: 1.116
+   A node in the ``available`` state can be manually cleaned by setting the
+   provision target state to ``clean``. It returns to ``available`` once
+   cleaning completes. This requires the
+   ``baremetal:node:set_provision_state:clean_available`` policy.
+
 Normal response code: 202
 
 Error codes:

@@ -881,6 +881,18 @@ node_policies = [
         ],
     ),
     policy.DocumentedRuleDefault(
+        name='baremetal:node:set_provision_state:clean_available',
+        check_str=SYSTEM_ADMIN_OR_OWNER_ADMIN,
+        scope_types=['system', 'project'],
+        description=('Allow manual cleaning of a node in the available state. '
+                     'The node returns to available without automated '
+                     'cleaning, so this is more strictly protected than '
+                     'other manual cleaning.'),
+        operations=[
+            {'path': '/nodes/{node_ident}/states/provision', 'method': 'PUT'}
+        ],
+    ),
+    policy.DocumentedRuleDefault(
         name='baremetal:node:set_provision_state:service_steps',
         check_str=SYSTEM_OR_OWNER_MEMBER_AND_LESSEE_ADMIN,
         scope_types=['system', 'project'],

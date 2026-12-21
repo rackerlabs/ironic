@@ -298,9 +298,11 @@ Manual cleaning
 destructive tasks that an operator wishes to perform either before the first
 workload has been assigned to a node or between workloads. When initiating a
 manual clean, the operator specifies the cleaning steps to be performed.
-Manual cleaning can only be performed when a node is in the ``manageable``
-state. Once the manual cleaning is finished, the node will be put in the
-``manageable`` state again.
+Manual cleaning can be performed when a node is in the ``manageable`` state
+or, starting with API version 1.116, in the ``available`` state. Once the
+manual cleaning is finished, the node will be put back in the state it was
+cleaned from. See :ref:`manual_cleaning_available` for what is different when
+cleaning a node in the ``available`` state.
 
 Ironic added support for manual cleaning in the 4.4 (Mitaka series)
 release.
@@ -314,16 +316,17 @@ In order for manual cleaning to work, you may need to configure a
 Starting manual cleaning via API
 --------------------------------
 
-Manual cleaning can only be performed when a node is in the ``manageable``
-state. The REST API request to initiate it is available in API version 1.15 and
-higher::
+Manual cleaning can be performed when a node is in the ``manageable`` state
+(API version 1.15 and higher) or in the ``available`` state (API version 1.116
+and higher). The REST API request to initiate it is::
 
     PUT /v1/nodes/<node_ident>/states/provision
 
 (Additional information is available `here <https://docs.openstack.org/api-ref/baremetal/index.html?expanded=change-node-provision-state-detail#change-node-provision-state>`_.)
 
 This API will allow operators to put a node directly into ``cleaning``
-provision state from ``manageable`` state via 'target': 'clean'.
+provision state from ``manageable`` or ``available`` state via
+'target': 'clean'.
 The PUT will also require the argument 'clean_steps' to be specified. This
 is an ordered list of cleaning steps. A cleaning step is represented by a
 dictionary (JSON), in the form::
@@ -455,6 +458,56 @@ To use a runbook for manual cleaning::
 Runbooks must be created and associated with nodes beforehand. Only runbooks
 that match the node's traits can be used for cleaning that node.
 For more information on the runbook API usage, see :ref:`runbooks`.
+
+.. _manual_cleaning_available:
+
+Manual cleaning from the available state
+----------------------------------------
+
+Starting with API version 1.116, a node in the ``available`` state can be
+manually cleaned, for example to update the firmware of nodes waiting to be
+deployed. Clean steps or a runbook are used just as when cleaning from
+``manageable``.
+
+* Once cleaning succeeds, the node returns to ``available`` *without* going
+  through automated cleaning again. The requested steps are expected to leave
+  the node fit for its next deployment.
+
+* Because this allows user-requested steps to run on a node which then becomes
+  available for deployment, it is protected by its own policy,
+  ``baremetal:node:set_provision_state:clean_available``, in addition to the
+  policies for cleaning from ``manageable``. By default it is limited to
+  system administrators and to administrators (or managers) of the project
+  owning the node. Members of the owning project and lessees can still clean
+  the node from ``manageable``.
+
+* A node in the ``available`` state which has an instance associated cannot
+  be cleaned, as it is reserved for a deployment which is about to start.
+
+If cleaning fails, or is aborted, the node moves to ``clean failed``, as usual.
+It does **not** go back to ``available`` directly, and cannot be cleaned again
+from ``clean failed``. To recover:
+
+#. Investigate and fix the failure, see `Troubleshooting`_, then move the
+   node to ``manageable``::
+
+       baremetal node manage <node>
+
+#. Either make the node available again by running automated cleaning::
+
+       baremetal node provide <node>
+
+   or retry the manual cleaning from ``manageable``. Note that the node then
+   returns to ``manageable``, not ``available``, once cleaning is done, and
+   needs to be provided (and automatically cleaned) before it can be
+   deployed::
+
+       baremetal node clean <node> --clean-steps <steps>
+       baremetal node provide <node>
+
+In both cases the node goes through automated cleaning (unless it is disabled)
+before it is available again. This is deliberate: once a manual cleaning has
+failed, nothing is known about the state the node was left in.
 
 Cleaning Network
 ================
@@ -679,4 +732,6 @@ to allow it to be scheduled by Nova.
   baremetal node provide $node_ident
 
 The node will begin automated cleaning from the start, and move to
-``available`` state when complete.
+``available`` state when complete. This is also the case for a node which
+failed manual cleaning started from the ``available`` state, see
+:ref:`manual_cleaning_available`.

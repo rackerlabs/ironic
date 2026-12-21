@@ -93,6 +93,13 @@ def do_node_clean(task, clean_steps=None, disable_ramdisk=False,
 
     clean_type = get_cleaning_flow(manual_clean)
 
+    # Manual cleaning started from MANAGEABLE has MANAGEABLE as its target
+    # provision state. In every other case (automated cleaning, or manual
+    # cleaning started from AVAILABLE) the default, AVAILABLE, is kept.
+    wait_target_state = (states.MANAGEABLE
+                         if node.target_provision_state == states.MANAGEABLE
+                         else None)
+
     LOG.debug('Starting %(type)s cleaning for node %(node)s',
               {'type': clean_type, 'node': node.uuid})
 
@@ -143,6 +150,8 @@ def do_node_clean(task, clean_steps=None, disable_ramdisk=False,
         return utils.cleaning_error_handler(task, msg)
 
     utils.wipe_cleaning_internal_info(task)
+    if manual_clean:
+        node.set_driver_internal_info('manual_cleaning', True)
     if clean_steps:
         node.set_driver_internal_info('clean_steps', clean_steps)
         node.set_driver_internal_info('cleaning_disable_ramdisk',
@@ -179,8 +188,7 @@ def do_node_clean(task, clean_steps=None, disable_ramdisk=False,
     except exception.AgentConnectionFailed:
         LOG.info('Agent is not yet running on node %(node)s, waiting for'
                  ' agent to come up for fast track', {'node': node.uuid})
-        target_state = states.MANAGEABLE if manual_clean else None
-        task.process_event('wait', target_state=target_state)
+        task.process_event('wait', target_state=wait_target_state)
         return
     except Exception as e:
         msg = (_('Failed to prepare node %(node)s for cleaning: %(e)s')
@@ -193,10 +201,7 @@ def do_node_clean(task, clean_steps=None, disable_ramdisk=False,
         # node.clean_step and then make an RPC call to
         # continue_node_clean to start cleaning.
 
-        # For manual cleaning, the target provision state is MANAGEABLE,
-        # whereas for automated cleaning, it is AVAILABLE (the default).
-        target_state = states.MANAGEABLE if manual_clean else None
-        task.process_event('wait', target_state=target_state)
+        task.process_event('wait', target_state=wait_target_state)
         return
 
     # For automated cleaning and for manual cleaning where early
@@ -237,11 +242,14 @@ def do_next_clean_step(task, step_index, disable_ramdisk=None):
     :param disable_ramdisk: Whether to skip booting ramdisk for cleaning.
     """
     node = task.node
-    # For manual cleaning, the target provision state is MANAGEABLE,
-    # whereas for automated cleaning, it is AVAILABLE.
-    manual_clean = node.target_provision_state == states.MANAGEABLE
+    # Manual cleaning started from MANAGEABLE has MANAGEABLE as its target
+    # provision state. In every other case (automated cleaning, or manual
+    # cleaning started from AVAILABLE) the default, AVAILABLE, is kept.
+    wait_target_state = (states.MANAGEABLE
+                         if node.target_provision_state == states.MANAGEABLE
+                         else None)
 
-    clean_type = get_cleaning_flow(manual_clean)
+    clean_type = get_cleaning_flow(utils.is_manual_cleaning(node))
 
     if step_index is None:
         steps = []
@@ -257,7 +265,8 @@ def do_next_clean_step(task, step_index, disable_ramdisk=None):
     LOG.info('Executing %(kind)s cleaning on node %(node)s, remaining steps: '
              '%(steps)s', {'node': node.uuid,
                            'steps': utils.sanitize_steps(steps),
-                           'kind': 'manual' if manual_clean else 'automated'})
+                           'kind': ('manual' if utils.is_manual_cleaning(node)
+                                    else 'automated')})
     # Execute each step until we hit an async step or run out of steps
     for ind, step in enumerate(steps):
         # Save which step we're about to start so we can restart
@@ -308,9 +317,7 @@ def do_next_clean_step(task, step_index, disable_ramdisk=None):
                               'step': utils.sanitize_steps(step)})
                     node.set_driver_internal_info(
                         async_steps.SKIP_CURRENT_CLEAN_STEP, False)
-                    target_state = (states.MANAGEABLE if manual_clean
-                                    else None)
-                    task.process_event('wait', target_state=target_state)
+                    task.process_event('wait', target_state=wait_target_state)
                     return
             if isinstance(e, exception.AgentInProgress):
                 LOG.info('Conductor attempted to process clean step for '
@@ -320,8 +327,7 @@ def do_next_clean_step(task, step_index, disable_ramdisk=None):
                           'error': e})
                 node.set_driver_internal_info(
                     async_steps.SKIP_CURRENT_CLEAN_STEP, False)
-                target_state = states.MANAGEABLE if manual_clean else None
-                task.process_event('wait', target_state=target_state)
+                task.process_event('wait', target_state=wait_target_state)
                 return
 
             utils.log_step_flow_history(
@@ -348,8 +354,7 @@ def do_next_clean_step(task, step_index, disable_ramdisk=None):
             LOG.info('Clean step %(step)s on node %(node)s being '
                      'executed asynchronously, waiting for driver.',
                      {'node': node.uuid, 'step': utils.sanitize_steps(step)})
-            target_state = states.MANAGEABLE if manual_clean else None
-            task.process_event('wait', target_state=target_state)
+            task.process_event('wait', target_state=wait_target_state)
             return
         elif result is not None:
             # NOTE(TheJulia): If your here debugging a step which fails,
@@ -392,7 +397,14 @@ def do_next_clean_step(task, step_index, disable_ramdisk=None):
     # Switch back to original interface, if necessary
     task.driver.deploy.restore_interface(task)
 
-    event = 'manage' if manual_clean or node.retired else 'done'
+    # NOTE: Cleaning returns the node to the state it was started from:
+    # MANAGEABLE for manual cleaning started from there, AVAILABLE otherwise
+    # (including manual cleaning started from AVAILABLE). A retired node
+    # always moves to MANAGEABLE.
+    if wait_target_state == states.MANAGEABLE or node.retired:
+        event = 'manage'
+    else:
+        event = 'done'
     # NOTE(rloo): No need to specify target prov. state; we're done
     task.process_event(event)
 

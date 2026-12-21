@@ -301,6 +301,16 @@ class TestRBACProjectScoped(TestACLBase):
             owner='3e8b1f6a-5c2d-4e7f-9a0b-6d4c2e1f8a35',
             lessee='b7d2a9c4-1f3e-4b6a-8c5d-0e9f7a2b4c61',
             provision_state='active')
+        # Node without a reservation, in a state where manual cleaning can
+        # be requested under the regular cleaning policies, rather than the
+        # stricter one for cleaning from the available state. It is owned
+        # by, and leased to, projects of its own so it is not visible in
+        # other node queries.
+        manageable_leased_node = db_utils.create_test_node(
+            uuid='4e7a1c9b-6d2f-4a3e-8b5c-1f0d9e2a7c38',
+            owner='6a2d8f4c-9e1b-4c7a-b3f5-2d8e0a6c4b19',
+            lessee='c5e9b3a7-2f6d-4e1c-9a8b-7d3f1e5c0a62',
+            provision_state='manageable')
         owned_node_port = db_utils.create_test_port(
             uuid='ebe30f19-358d-41e1-8d28-fd7357a0164c',
             node_id=owned_node['id'],
@@ -380,6 +390,7 @@ class TestRBACProjectScoped(TestACLBase):
             'owner_node_ident': owner_node_ident,
             'runbook_node_ident': runbook_node['uuid'],
             'active_leased_node_ident': active_leased_node['uuid'],
+            'manageable_leased_node_ident': manageable_leased_node['uuid'],
             'lessee_node_ident': lessee_node_ident,
             'allocated_node_ident': lessee_node_ident,
             'volume_target_ident': fake_db_volume_target['uuid'],

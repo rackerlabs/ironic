@@ -97,6 +97,24 @@ values:
     X-Auth-Token: 'active-node-lessee-member-token'
     X-Project-Id: b7d2a9c4-1f3e-4b6a-8c5d-0e9f7a2b4c61
     X-Roles: member,reader
+  # Projects which only own, and only lease, the node used for manual
+  # cleaning tests from the manageable state.
+  manageable_leased_node_owner_member_headers: &manageable_leased_node_owner_member_headers
+    X-Auth-Token: 'manageable-node-owner-member-token'
+    X-Project-Id: 6a2d8f4c-9e1b-4c7a-b3f5-2d8e0a6c4b19
+    X-Roles: member,reader
+  manageable_leased_node_owner_reader_headers: &manageable_leased_node_owner_reader_headers
+    X-Auth-Token: 'manageable-node-owner-reader-token'
+    X-Project-Id: 6a2d8f4c-9e1b-4c7a-b3f5-2d8e0a6c4b19
+    X-Roles: reader
+  manageable_leased_node_lessee_admin_headers: &manageable_leased_node_lessee_admin_headers
+    X-Auth-Token: 'manageable-node-lessee-admin-token'
+    X-Project-Id: c5e9b3a7-2f6d-4e1c-9a8b-7d3f1e5c0a62
+    X-Roles: admin,manager,member,reader
+  manageable_leased_node_lessee_member_headers: &manageable_leased_node_lessee_member_headers
+    X-Auth-Token: 'manageable-node-lessee-member-token'
+    X-Project-Id: c5e9b3a7-2f6d-4e1c-9a8b-7d3f1e5c0a62
+    X-Roles: member,reader
   service_headers: &service_headers
     X-Auth-Token: 'service-token'
     X-Project-Id: ae64129e-b188-4662-b014-4127f4366ee6
@@ -1444,14 +1462,16 @@ service_cannot_change_provision_state:
   body: *provision_body
   assert_status: 404
 
-# The following tests fail on lock checking, which is fine,
-# as it demonstrates we're past API RBAC policy checking...
-# And these checks center around secondary policies, so the
-# what we send is more important.
-owner_member_can_set_provision_state_clean:
+# Manual cleaning from the available state returns the node to available
+# without automated cleaning in between, so it is limited to system and
+# owner admins (and managers) by the clean_available policy. The owned and
+# leased nodes are available. Allowed requests reach the mocked RPC API,
+# which returns 503, demonstrating we're past API RBAC policy checking and
+# request validation.
+owner_admin_can_set_provision_state_clean_available:
   path: '/v1/nodes/{owner_node_ident}/states/provision'
   method: put
-  headers: *owner_member_headers
+  headers: *owner_admin_headers
   body: &provision_body_clean_steps
     target: clean
     clean_steps:
@@ -1460,26 +1480,70 @@ owner_member_can_set_provision_state_clean:
         args:
           foo: bar
         priority: 99
-  assert_status: 409
+  assert_status: 503
 
-owner_reader_cannot_set_provision_state_clean:
+owner_manager_can_set_provision_state_clean_available:
+  path: '/v1/nodes/{owner_node_ident}/states/provision'
+  method: put
+  headers: *owner_manager_headers
+  body: *provision_body_clean_steps
+  assert_status: 503
+
+owner_member_cannot_set_provision_state_clean_available:
+  path: '/v1/nodes/{owner_node_ident}/states/provision'
+  method: put
+  headers: *owner_member_headers
+  body: *provision_body_clean_steps
+  assert_status: 403
+
+owner_reader_cannot_set_provision_state_clean_available:
   path: '/v1/nodes/{owner_node_ident}/states/provision'
   method: put
   headers: *owner_reader_headers
   body: *provision_body_clean_steps
   assert_status: 403
 
-lessee_admin_can_set_provision_state_clean:
+lessee_admin_cannot_set_provision_state_clean_available:
   path: '/v1/nodes/{lessee_node_ident}/states/provision'
   method: put
   headers: *lessee_admin_headers
   body: *provision_body_clean_steps
-  assert_status: 409
+  assert_status: 403
 
-lessee_member_cannot_set_provision_state_clean:
+lessee_member_cannot_set_provision_state_clean_available:
   path: '/v1/nodes/{lessee_node_ident}/states/provision'
   method: put
   headers: *lessee_member_headers
+  body: *provision_body_clean_steps
+  assert_status: 403
+
+# Manual cleaning from the manageable state only needs the regular
+# cleaning policies.
+owner_member_can_set_provision_state_clean:
+  path: '/v1/nodes/{manageable_leased_node_ident}/states/provision'
+  method: put
+  headers: *manageable_leased_node_owner_member_headers
+  body: *provision_body_clean_steps
+  assert_status: 503
+
+owner_reader_cannot_set_provision_state_clean:
+  path: '/v1/nodes/{manageable_leased_node_ident}/states/provision'
+  method: put
+  headers: *manageable_leased_node_owner_reader_headers
+  body: *provision_body_clean_steps
+  assert_status: 403
+
+lessee_admin_can_set_provision_state_clean:
+  path: '/v1/nodes/{manageable_leased_node_ident}/states/provision'
+  method: put
+  headers: *manageable_leased_node_lessee_admin_headers
+  body: *provision_body_clean_steps
+  assert_status: 503
+
+lessee_member_cannot_set_provision_state_clean:
+  path: '/v1/nodes/{manageable_leased_node_ident}/states/provision'
+  method: put
+  headers: *manageable_leased_node_lessee_member_headers
   body: *provision_body_clean_steps
   assert_status: 403
 

@@ -1336,6 +1336,7 @@ class ConductorManager(base_manager.BaseConductorManager):
                                    exception.NodeLocked,
                                    exception.NoFreeConductorWorker,
                                    exception.ConcurrentActionLimit,
+                                   exception.NodeAssociated,
                                    exception.StepNotAllowed)
     def do_node_clean(self, context, node_id, clean_steps,
                       disable_ramdisk=False):
@@ -1361,7 +1362,10 @@ class ConductorManager(base_manager.BaseConductorManager):
                 'args': {'force': True} }
         :param disable_ramdisk: Optional. Whether to disable the ramdisk boot.
         :raises: InvalidParameterValue if power validation fails.
-        :raises: InvalidStateRequested if the node is not in manageable state.
+        :raises: InvalidStateRequested if the node is not in manageable or
+                 available state.
+        :raises: NodeAssociated if the node is in available state and has
+                 an instance associated with it.
         :raises: NodeLocked if node is locked by another conductor.
         :raises: NoFreeConductorWorker when there is no free worker to start
                  async task.
@@ -1375,6 +1379,11 @@ class ConductorManager(base_manager.BaseConductorManager):
             if node.maintenance:
                 raise exception.NodeInMaintenance(op=_('cleaning'),
                                                   node=node.uuid)
+            if node.provision_state == states.AVAILABLE and node.instance_uuid:
+                # NOTE: The node is reserved for a deployment which is about
+                # to start, do not take it away.
+                raise exception.NodeAssociated(
+                    node=node.uuid, instance=node.instance_uuid)
 
             # NOTE(rloo): cleaning.do_node_clean() will also make similar calls
             # to validate power & network, but we are doing it again here so
@@ -1396,6 +1405,11 @@ class ConductorManager(base_manager.BaseConductorManager):
             conductor_steps.check_disallowed_steps(
                 clean_steps, 'clean', raise_on_disallowed=True)
 
+            # NOTE: A node is returned to the state it was cleaned from.
+            # AVAILABLE is the default target of the cleaning states.
+            target_state = (states.AVAILABLE
+                            if node.provision_state == states.AVAILABLE
+                            else states.MANAGEABLE)
             try:
                 task.process_event(
                     'clean',
@@ -1403,7 +1417,7 @@ class ConductorManager(base_manager.BaseConductorManager):
                     call_args=(cleaning.do_node_clean, task,
                                clean_steps, disable_ramdisk, False),
                     err_handler=utils.provisioning_error_handler,
-                    target_state=states.MANAGEABLE)
+                    target_state=target_state)
             except exception.InvalidState:
                 raise exception.InvalidStateRequested(
                     action='manual clean', node=node.uuid,
