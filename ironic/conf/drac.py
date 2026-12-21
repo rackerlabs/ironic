@@ -60,9 +60,14 @@ opts = [
                min=1,
                default=15,
                help=_('Number of seconds to wait between checks of a '
-                      'running tenant account reset import on iDRAC9, '
-                      'and between cleanups of reset state left by '
-                      'failed steps.')),
+                      'running tenant account reset import on iDRAC9.')),
+    cfg.IntOpt('tenant_reset_timeout',
+               min=1,
+               default=300,
+               help=_('Number of seconds a tenant account reset import on '
+                      'iDRAC9 may run before the step fails. Each wait, '
+                      'including a retry that follows an earlier import, '
+                      'gets the full timeout.')),
     cfg.StrOpt('oidc_discovery_url',
                help=_('Default OpenID Connect provider discovery URL used by '
                       'the idrac-redfish set_oidc_config clean and service '

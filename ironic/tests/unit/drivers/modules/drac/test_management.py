@@ -27,6 +27,7 @@ from unittest import mock
 
 import sushy
 from sushy.oem.dell.resources.manager import job_collection
+from sushy import taskmonitor
 
 import ironic.common.boot_devices
 from ironic.common import exception
@@ -1122,10 +1123,14 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
             drac_mgmt._remove_tenant_accounts(
                 task, [8, 9], {'Users.8.UserName': 't-aaaaaaaaaaaa',
                                'Users.9.UserName': ''})
-            set_attrs.assert_called_once_with(
-                task, {'Users.8.Enable': 'Disabled',
-                       'Users.9.Enable': 'Disabled',
-                       'Users.9.UserName': mock.ANY}, target='iDRAC')
+            # Named accounts are disabled before the job queue check; blank
+            # ones get a temporary name just before the import.
+            self.assertEqual([
+                mock.call(task, {'Users.8.Enable': 'Disabled'},
+                          target='iDRAC'),
+                mock.call(task, {'Users.9.Enable': 'Disabled',
+                                 'Users.9.UserName': mock.ANY},
+                          target='iDRAC')], set_attrs.call_args_list)
             self.assertTrue(tenant_user.is_tenant_username(
                 set_attrs.call_args.args[1]['Users.9.UserName']))
         monitor.wait.assert_not_called()
@@ -1384,7 +1389,7 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
         self.node.refresh()
         self.assertEqual(
             {'uri': '/redfish/v1/TaskService/Tasks/1', 'slots': [8],
-             'deadline': 1000 + drac_mgmt._TENANT_ACCOUNT_RESET_TIMEOUT},
+             'deadline': 1000 + drac_mgmt.CONF.drac.tenant_reset_timeout},
             self.node.driver_internal_info[drac_mgmt._TENANT_REMOVAL_TASK])
 
     @mock.patch.object(drac_utils, 'execute_oem_manager_method', autospec=True)
@@ -1445,6 +1450,63 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
                     self._assert_tenant_retry_state()
 
     @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'execute_oem_manager_method', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_task_monitor', autospec=True)
+    def test_tenant_reset_malformed_monitor_checks_job(
+            self, get_monitor, execute, get_attrs):
+        conn = mock.Mock()
+        response = conn.get.return_value
+        response.status_code = 202
+        get_monitor.side_effect = (
+            lambda node, uri: taskmonitor.TaskMonitor(conn, uri))
+        execute.return_value = {'JobState': 'Running'}
+        for body in (b'invalid JSON', b'null', b'[]'):
+            response.content = body
+            response.json.side_effect = lambda: json.loads(response.content)
+            for deadline in (200, 0):
+                with self.subTest(body=body, deadline=deadline):
+                    info = self._setup_tenant_reset_wait(deadline=deadline)
+                    execute.reset_mock()
+                    with mock.patch.object(drac_mgmt.time, 'time',
+                                           autospec=True, return_value=100):
+                        fail, success = self._check_tenant_reset()
+                    execute.assert_called_once_with(
+                        mock.ANY, 'read tenant account reset job', mock.ANY)
+                    success.assert_not_called()
+                    get_attrs.assert_not_called()
+                    if deadline == 0:
+                        fail.assert_called_once()
+                        self._assert_tenant_retry_state()
+                    else:
+                        fail.assert_not_called()
+                        self.assertEqual(info, self.node.driver_internal_info[
+                            drac_mgmt._TENANT_REMOVAL_TASK])
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'execute_oem_manager_method', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_task_monitor', autospec=True)
+    def test_tenant_reset_malformed_job_keeps_import(
+            self, get_monitor, execute, get_attrs):
+        get_monitor.side_effect = exception.RedfishError(error='No monitor')
+        for payload in (None, []):
+            for deadline in (200, 0):
+                with self.subTest(payload=payload, deadline=deadline):
+                    info = self._setup_tenant_reset_wait(deadline=deadline)
+                    execute.return_value = payload
+                    with mock.patch.object(drac_mgmt.time, 'time',
+                                           autospec=True, return_value=100):
+                        fail, success = self._check_tenant_reset()
+                    success.assert_not_called()
+                    get_attrs.assert_not_called()
+                    if deadline == 0:
+                        fail.assert_called_once()
+                        self._assert_tenant_retry_state()
+                    else:
+                        fail.assert_not_called()
+                        self.assertEqual(info, self.node.driver_internal_info[
+                            drac_mgmt._TENANT_REMOVAL_TASK])
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
     @mock.patch.object(redfish_utils, '_get_connection', autospec=True)
     def test_tenant_reset_other_redfish_error_keeps_import(self,
                                                            get_connection,
@@ -1468,6 +1530,32 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
                 else:
                     self.assertEqual(info, self.node.driver_internal_info[
                         drac_mgmt._TENANT_REMOVAL_TASK])
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(redfish_utils, 'get_task_monitor', autospec=True)
+    def test_tenant_reset_keeps_pending_slots_the_import_did_not_cover(
+            self, get_monitor, get_attrs):
+        # The step followed an earlier import of slot 8. Slot 9 is blank
+        # with leftover grants and was never in that import.
+        self._setup_tenant_reset_wait()
+        self.node.set_driver_internal_info(
+            drac_mgmt._TENANT_REMOVAL_PENDING, [8, 9])
+        self.node.save()
+        get_monitor.return_value.is_processing = False
+        get_monitor.return_value.get_task.return_value = mock.Mock(
+            task_state=sushy.TASK_STATE_COMPLETED,
+            task_status=sushy.HEALTH_OK)
+        get_attrs.return_value = {'Users.8.UserName': '',
+                                  'Users.8.Enable': 'Disabled',
+                                  'Users.8.Privilege': 0}
+        fail, success = self._check_tenant_reset()
+        success.assert_called_once()
+        fail.assert_not_called()
+        self.node.refresh()
+        self.assertEqual([9], self.node.driver_internal_info[
+            drac_mgmt._TENANT_REMOVAL_PENDING])
+        self.assertNotIn(drac_mgmt._TENANT_REMOVAL_TASK,
+                         self.node.driver_internal_info)
 
     @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
     @mock.patch.object(drac_utils, 'execute_oem_manager_method', autospec=True)
@@ -1658,7 +1746,11 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
                         exception.RedfishError,
                         'JID_9 is running.*clear_job_queue',
                         self.management.remove_tenant_users, task)
-                set_attrs.assert_not_called()
+                # Access is revoked even though the import is refused.
+                set_attrs.assert_called_once_with(
+                    mock.ANY, {'Users.8.Enable': 'Disabled'},
+                    target='iDRAC')
+                set_attrs.reset_mock()
                 execute.assert_not_called()
                 self.node.refresh()
                 self.assertEqual([8], self.node.driver_internal_info[
@@ -1685,37 +1777,6 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
         log_exc.assert_called_once()
         get_attrs.assert_not_called()
         self._assert_tenant_retry_state()
-
-    @mock.patch.object(task_manager, 'acquire', autospec=True)
-    def test__clear_tenant_removal_failed(self, mock_acquire):
-        mock_manager = mock.Mock()
-        task = mock.Mock(node=self.node,
-                         driver=mock.Mock(management=self.management))
-        mock_acquire.return_value = mock.MagicMock(
-            __enter__=mock.MagicMock(return_value=task))
-        # A callback timeout failed the step, or the node moved on before
-        # the lock was taken.
-        for state, cleared in ((states.CLEANFAIL, True),
-                               (states.CLEANING, False)):
-            with self.subTest(state=state):
-                self._setup_tenant_reset_wait()
-                self.node.provision_state = state
-                self.node.save()
-                mock_manager.iter_nodes.return_value = [
-                    (self.node.uuid, 'idrac', '',
-                     self.node.driver_internal_info)]
-                self.management._clear_tenant_removal_failed(
-                    mock_manager, self.context)
-                self.node.refresh()
-                if cleared:
-                    self._assert_tenant_retry_state()
-                else:
-                    self.assertIn(drac_mgmt._TENANT_REMOVAL_TASK,
-                                  self.node.driver_internal_info)
-        filters = mock_manager.iter_nodes.call_args[1]['filters']
-        self.assertEqual({states.CLEANFAIL, states.DEPLOYFAIL,
-                          states.SERVICEFAIL}, filters['provision_state_in'])
-        self.assertNotIn('maintenance', filters)
 
     @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
     @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
@@ -2580,6 +2641,48 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
     @mock.patch.object(drac_utils, 'execute_oem_manager_method', autospec=True)
     @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
     @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
+    def test_remove_tenant_users_skips_already_reset_slots(
+            self, set_attrs, get_attrs, execute_oem):
+        # An earlier import finished but its step timed out or failed.
+        self.node.set_driver_internal_info(
+            drac_mgmt._TENANT_REMOVAL_PENDING, [8])
+        self.node.save()
+        get_attrs.return_value = {
+            'Users.8.UserName': '', 'Users.8.Enable': 'Disabled',
+            'Users.8.Privilege': 0, 'Users.8.SHA256Password': ''}
+        with task_manager.acquire(
+                self.context, self.node.uuid, shared=False) as task:
+            self._run_remove_tenant_users(task)
+        set_attrs.assert_not_called()
+        execute_oem.assert_not_called()
+        self.unfinished_imports.assert_called_once()
+        self.node.refresh()
+        self.assertNotIn(drac_mgmt._TENANT_REMOVAL_PENDING,
+                         self.node.driver_internal_info)
+
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    def test_remove_tenant_users_clean_slot_still_checks_running_import(
+            self, get_attrs):
+        # A clean slot is not reported reset while an import still runs.
+        self.node.set_driver_internal_info(
+            drac_mgmt._TENANT_REMOVAL_PENDING, [8])
+        self.node.save()
+        self.unfinished_imports.return_value = {'JID_9'}
+        get_attrs.return_value = {
+            'Users.8.UserName': '', 'Users.8.Enable': 'Disabled',
+            'Users.8.Privilege': 0, 'Users.8.SHA256Password': ''}
+        with task_manager.acquire(
+                self.context, self.node.uuid, shared=False) as task:
+            self.assertRaisesRegex(
+                exception.RedfishError, 'JID_9 is running',
+                self.management.remove_tenant_users, task)
+        self.node.refresh()
+        self.assertEqual([8], self.node.driver_internal_info[
+            drac_mgmt._TENANT_REMOVAL_PENDING])
+
+    @mock.patch.object(drac_utils, 'execute_oem_manager_method', autospec=True)
+    @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
+    @mock.patch.object(drac_utils, 'set_dell_attributes', autospec=True)
     def test_remove_tenant_users_retries_partial_batch(
             self, set_attrs, get_attrs, execute_oem):
         original = {'Users.8.UserName': 't-aaaaaaaaaaaa',
@@ -2596,9 +2699,10 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
             task_status=sushy.HEALTH_OK)
         execute_oem.side_effect = (
             lambda actual_task, name, operation: operation(manager))
-        # Slot 8 resets completely, but slot 9 retains a hash. Both slots
-        # must remain tracked across retries, even with blank usernames.
-        for current in (original, partial):
+        # Slot 8 resets completely, but slot 9 retains a hash. Slot 9 stays
+        # tracked across retries, even with a blank username. Slot 8 is
+        # clean, so retries do not import it again.
+        for current, tracked in ((original, [8, 9]), (partial, [9])):
             get_attrs.side_effect = [current, partial]
             with task_manager.acquire(
                     self.context, self.node.uuid, shared=False) as task:
@@ -2606,7 +2710,7 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
                     exception.RedfishError, 'remain after removal .*slot 9',
                     self._run_remove_tenant_users, task)
             self.node.refresh()
-            self.assertEqual([8, 9], self.node.driver_internal_info[
+            self.assertEqual(tracked, self.node.driver_internal_info[
                 drac_mgmt._TENANT_REMOVAL_PENDING])
         get_attrs.side_effect = [partial, removed]
         with task_manager.acquire(
@@ -2616,21 +2720,21 @@ class DracRedfishManagementTestCase(test_utils.BaseDracTest):
         self.assertNotIn(drac_mgmt._TENANT_REMOVAL_PENDING,
                          self.node.driver_internal_info)
         self.assertEqual(3, manager.import_system_configuration.call_count)
-        for call in manager.import_system_configuration.call_args_list:
-            self.assertIn('Users.8#UserName', call.args[0])
+        calls = manager.import_system_configuration.call_args_list
+        self.assertIn('Users.8#UserName', calls[0].args[0])
+        for call in calls:
             self.assertIn('Users.9#UserName', call.args[0])
+        for call in calls[1:]:
+            self.assertNotIn('Users.8#UserName', call.args[0])
         self.assertEqual(3, set_attrs.call_count)
         self.assertEqual({'Users.8.Enable': 'Disabled',
                           'Users.9.Enable': 'Disabled'},
                          set_attrs.call_args_list[0].args[1])
         for call in set_attrs.call_args_list[1:]:
-            self.assertEqual({'Users.8.Enable': 'Disabled',
-                              'Users.9.Enable': 'Disabled',
-                              'Users.8.UserName': mock.ANY,
+            self.assertEqual({'Users.9.Enable': 'Disabled',
                               'Users.9.UserName': mock.ANY}, call.args[1])
-            for slot in (8, 9):
-                self.assertTrue(tenant_user.is_tenant_username(
-                    call.args[1]['Users.%d.UserName' % slot]))
+            self.assertTrue(tenant_user.is_tenant_username(
+                call.args[1]['Users.9.UserName']))
 
     @mock.patch.object(drac_utils, 'execute_oem_manager_method', autospec=True)
     @mock.patch.object(drac_utils, 'get_dell_attributes', autospec=True)
