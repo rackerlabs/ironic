@@ -542,7 +542,8 @@ class DoNodeCleanTestCase(db_base.DbTestCase):
                 autospec=True)
     def __do_node_clean(self, mock_power_valid, mock_network_valid,
                         mock_next_step, mock_steps, clean_steps=None,
-                        disable_ramdisk=False, automated_with_steps=False):
+                        disable_ramdisk=False, automated_with_steps=False,
+                        stale_manual_flag=False):
         if clean_steps and not automated_with_steps:
             tgt_prov_state = states.MANAGEABLE
         else:
@@ -556,13 +557,18 @@ class DoNodeCleanTestCase(db_base.DbTestCase):
 
             mock_steps.side_effect = set_steps
 
+        info = {'agent_secret_token': 'old'}
+        if stale_manual_flag:
+            # Left behind by a failed manual cleaning started from AVAILABLE
+            info['manual_cleaning'] = True
+
         node = obj_utils.create_test_node(
             self.context, driver='fake-hardware',
             provision_state=states.CLEANING,
             target_provision_state=tgt_prov_state,
             last_error=None,
             power_state=states.POWER_OFF,
-            driver_internal_info={'agent_secret_token': 'old'})
+            driver_internal_info=info)
 
         with task_manager.acquire(
                 self.context, node.uuid, shared=False) as task:
@@ -586,6 +592,14 @@ class DoNodeCleanTestCase(db_base.DbTestCase):
             if clean_steps:
                 self.assertEqual(clean_steps,
                                  node.driver_internal_info['clean_steps'])
+            # Manual cleaning is flagged, as its target provision state
+            # does not tell it apart when started from AVAILABLE.
+            if clean_steps and not automated_with_steps:
+                self.assertTrue(
+                    node.driver_internal_info.get('manual_cleaning'))
+            else:
+                self.assertNotIn('manual_cleaning',
+                                 node.driver_internal_info)
             self.assertFalse(node.maintenance)
             self.assertNotIn('agent_secret_token', node.driver_internal_info)
 
@@ -598,6 +612,12 @@ class DoNodeCleanTestCase(db_base.DbTestCase):
 
     def test__do_node_clean_manual(self):
         self.__do_node_clean(clean_steps=[self.deploy_raid])
+
+    def test__do_node_clean_automated_wipes_stale_manual_flag(self):
+        # A node which failed manual cleaning started from AVAILABLE keeps
+        # the manual cleaning flag in CLEANFAIL. When it is later provided
+        # from MANAGEABLE, the automated cleaning must not inherit it.
+        self.__do_node_clean(stale_manual_flag=True)
 
     def test__do_node_clean_manual_disable_ramdisk(self):
         self.__do_node_clean(clean_steps=[self.deploy_raid],
@@ -788,7 +808,8 @@ class DoNodeCleanTestCase(db_base.DbTestCase):
     @mock.patch('ironic.drivers.modules.fake.FakeDeploy.execute_clean_step',
                 autospec=True)
     def _do_next_clean_step_last_step_noop(self, mock_execute, manual=False,
-                                           retired=False, fast_track=False):
+                                           retired=False, fast_track=False,
+                                           manual_from_available=False):
         if fast_track:
             self.config(fast_track=True, group='deploy')
         # Resume where last_step is the last cleaning step, should be noop
@@ -797,6 +818,10 @@ class DoNodeCleanTestCase(db_base.DbTestCase):
                 'clean_step_index': len(self.clean_steps) - 1,
                 'agent_url': 'test-url',
                 'agent_secret_token': 'token'}
+        if manual_from_available:
+            # Manual cleaning started from AVAILABLE keeps the default
+            # target, and is recognised by this flag instead.
+            info['manual_cleaning'] = True
 
         node = obj_utils.create_test_node(
             self.context, driver='fake-hardware',
@@ -822,6 +847,7 @@ class DoNodeCleanTestCase(db_base.DbTestCase):
         self.assertEqual(states.NOSTATE, node.target_provision_state)
         self.assertEqual({}, node.clean_step)
         self.assertNotIn('clean_step_index', node.driver_internal_info)
+        self.assertNotIn('manual_cleaning', node.driver_internal_info)
         self.assertIsNone(node.driver_internal_info['clean_steps'])
         self.assertFalse(mock_execute.called)
         if fast_track:
@@ -840,8 +866,18 @@ class DoNodeCleanTestCase(db_base.DbTestCase):
     def test__do_next_clean_step_manual_last_step_noop(self):
         self._do_next_clean_step_last_step_noop(manual=True)
 
+    def test__do_next_clean_step_manual_from_available_last_step_noop(self):
+        # The node returns to AVAILABLE, not MANAGEABLE, and the flag is
+        # wiped once cleaning is done.
+        self._do_next_clean_step_last_step_noop(manual_from_available=True)
+
     def test__do_next_clean_step_retired_last_step_change_tgt_state(self):
         self._do_next_clean_step_last_step_noop(retired=True)
+
+    def test__do_next_clean_step_manual_from_available_retired(self):
+        # A retired node still moves to MANAGEABLE
+        self._do_next_clean_step_last_step_noop(manual_from_available=True,
+                                                retired=True)
 
     def test__do_next_clean_step_last_step_noop_fast_track(self):
         self._do_next_clean_step_last_step_noop(fast_track=True)
@@ -969,17 +1005,23 @@ class DoNodeCleanTestCase(db_base.DbTestCase):
                 autospec=True)
     @mock.patch.object(fake.FakeDeploy, 'tear_down_cleaning', autospec=True)
     def _do_next_clean_step_execute_fail(self, tear_mock, mock_execute,
-                                         mock_collect_logs, manual=False):
+                                         mock_collect_logs, manual=False,
+                                         manual_from_available=False):
         # When a clean step fails, go to CLEANFAIL
         tgt_prov_state = states.MANAGEABLE if manual else states.AVAILABLE
+        info = {'clean_steps': self.clean_steps,
+                'clean_step_index': None}
+        if manual_from_available:
+            # Manual cleaning started from AVAILABLE keeps the default
+            # target, and is recognised by this flag instead.
+            info['manual_cleaning'] = True
 
         node = obj_utils.create_test_node(
             self.context, driver='fake-hardware',
             provision_state=states.CLEANING,
             target_provision_state=tgt_prov_state,
             last_error=None,
-            driver_internal_info={'clean_steps': self.clean_steps,
-                                  'clean_step_index': None},
+            driver_internal_info=info,
             clean_step={})
         mock_execute.side_effect = Exception()
 
@@ -998,6 +1040,10 @@ class DoNodeCleanTestCase(db_base.DbTestCase):
         self.assertIsNotNone(node.last_error)
         self.assertTrue(node.maintenance)
         self.assertEqual(faults.CLEAN_FAILURE, node.fault)
+        # The error handling does not wipe the manual cleaning flag, so the
+        # failed node is still known to have been cleaned manually.
+        if manual_from_available:
+            self.assertTrue(node.driver_internal_info.get('manual_cleaning'))
         mock_execute.assert_called_once_with(
             mock.ANY, mock.ANY, self.clean_steps[0])
         mock_collect_logs.assert_called_once_with(mock.ANY, label='cleaning')
@@ -1007,6 +1053,10 @@ class DoNodeCleanTestCase(db_base.DbTestCase):
 
     def test__do_next_clean_step_manual_execute_fail(self):
         self._do_next_clean_step_execute_fail(manual=True)
+
+    def test__do_next_clean_step_manual_from_available_execute_fail(self):
+        # The node fails with AVAILABLE kept as its target provision state
+        self._do_next_clean_step_execute_fail(manual_from_available=True)
 
     @mock.patch('ironic.drivers.modules.fake.FakeDeploy.execute_clean_step',
                 autospec=True)

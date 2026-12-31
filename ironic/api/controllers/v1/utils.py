@@ -2255,6 +2255,15 @@ def allow_service_verb():
     return api.request.version.minor >= versions.MINOR_87_SERVICE
 
 
+def allow_clean_available():
+    """Check if manual cleaning may be used on nodes in available state.
+
+    Version 1.116 of the API allows manual cleaning of available nodes.
+    """
+    return (api.request.version.minor
+            >= versions.MINOR_116_CLEAN_AVAILABLE)
+
+
 def check_allow_deploy_steps(target, deploy_steps):
     """Check if deploy steps are allowed"""
 

@@ -593,9 +593,12 @@ def cleaning_error_handler(task, logmsg, errmsg=None, traceback=False,
         # We don't need to keep the old agent URL, or token
         # as it should change upon the next cleaning attempt.
         wipe_token_and_url(task)
-    # For manual cleaning, the target provision state is MANAGEABLE, whereas
-    # for automated cleaning, it is AVAILABLE.
-    manual_clean = node.target_provision_state == states.MANAGEABLE
+    # Manual cleaning started from MANAGEABLE has MANAGEABLE as its target
+    # provision state, and keeps it when failing. Automated cleaning, and
+    # manual cleaning started from AVAILABLE, keep the default, AVAILABLE.
+    fail_target_state = (states.MANAGEABLE
+                         if node.target_provision_state == states.MANAGEABLE
+                         else None)
     node_history_record(node, event=errmsg, event_type=states.CLEANING,
                         error=True)
     # NOTE(dtantsur): avoid overwriting existing maintenance_reason
@@ -612,8 +615,7 @@ def cleaning_error_handler(task, logmsg, errmsg=None, traceback=False,
     task.driver.deploy.restore_interface(task)
 
     if set_fail_state and node.provision_state != states.CLEANFAIL:
-        target_state = states.MANAGEABLE if manual_clean else None
-        task.process_event('fail', target_state=target_state)
+        task.process_event('fail', target_state=fail_target_state)
 
 
 def cleanup_servicewait_timeout(task):
@@ -692,9 +694,21 @@ def wipe_cleaning_internal_info(task):
     node.del_driver_internal_info('cleaning_disable_ramdisk')
     node.del_driver_internal_info('steps_validated')
     node.del_driver_internal_info('declarative_cleaning')
+    node.del_driver_internal_info('manual_cleaning')
     # Remove agent start attempt tracking since cleaning is complete/aborted
     node.del_driver_internal_info('agent_start_attempted')
     async_steps.remove_node_flags(node)
+
+
+def is_manual_cleaning(node):
+    """Whether the node is going through manual cleaning.
+
+    Manual cleaning started from MANAGEABLE has MANAGEABLE as its target
+    provision state. Started from AVAILABLE, its target is AVAILABLE, like
+    automated cleaning, so it is recorded in driver_internal_info instead.
+    """
+    return (node.target_provision_state == states.MANAGEABLE
+            or bool(node.driver_internal_info.get('manual_cleaning')))
 
 
 def wipe_service_internal_info(task):

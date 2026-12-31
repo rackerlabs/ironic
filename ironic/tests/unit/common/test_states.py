@@ -12,6 +12,7 @@
 #    License for the specific language governing permissions and limitations
 #    under the License.
 
+from ironic.common import state_machine
 from ironic.common import states
 from ironic.tests import base
 
@@ -34,3 +35,75 @@ class StatesTest(base.TestCase):
                     len(value), 15,
                     "Value for state: {} is greater than 15 characters".format(
                         key))
+
+
+class CleanStateMachineTest(base.TestCase):
+
+    def _machine(self, state, target=None):
+        m = state_machine.machine.copy()
+        m.initialize(start_state=state, target_state=target)
+        return m
+
+    def test_clean_from_available(self):
+        m = self._machine(states.AVAILABLE)
+        m.process_event('clean', target_state=states.AVAILABLE)
+        self.assertEqual(states.CLEANING, m.current_state)
+        self.assertEqual(states.AVAILABLE, m.target_state)
+
+    def test_clean_from_available_done(self):
+        m = self._machine(states.CLEANING, states.AVAILABLE)
+        m.process_event('done')
+        self.assertEqual(states.AVAILABLE, m.current_state)
+
+    def test_clean_from_manageable_unchanged(self):
+        m = self._machine(states.MANAGEABLE)
+        m.process_event('clean', target_state=states.MANAGEABLE)
+        self.assertEqual(states.CLEANING, m.current_state)
+        m.process_event('manage')
+        self.assertEqual(states.MANAGEABLE, m.current_state)
+
+    def _fail_clean_from_available(self, event='fail', wait=False):
+        m = self._machine(states.AVAILABLE)
+        m.process_event('clean', target_state=states.AVAILABLE)
+        if wait:
+            m.process_event('wait')
+        m.process_event(event)
+        self.assertEqual(states.CLEANFAIL, m.current_state)
+        self.assertEqual(states.AVAILABLE, m.target_state)
+        return m
+
+    def test_clean_from_available_fail(self):
+        self._fail_clean_from_available()
+
+    def test_clean_from_available_abort(self):
+        self._fail_clean_from_available(event='abort', wait=True)
+
+    def test_clean_from_available_fail_no_direct_recovery(self):
+        # A failed node cannot go back to AVAILABLE, nor be cleaned again,
+        # without first moving to MANAGEABLE.
+        m = self._fail_clean_from_available()
+        for event in ('provide', 'clean', 'done'):
+            self.assertFalse(m.is_actionable_event(event), event)
+
+    def test_clean_from_available_fail_recover_with_provide(self):
+        # Recovery: move to MANAGEABLE, then provide, which runs automated
+        # cleaning before the node returns to AVAILABLE.
+        m = self._fail_clean_from_available()
+        m.process_event('manage')
+        self.assertEqual(states.MANAGEABLE, m.current_state)
+        m.process_event('provide')
+        self.assertEqual(states.CLEANING, m.current_state)
+        self.assertEqual(states.AVAILABLE, m.target_state)
+        m.process_event('done')
+        self.assertEqual(states.AVAILABLE, m.current_state)
+
+    def test_clean_from_available_fail_retry_from_manageable(self):
+        # Retrying manual cleaning from MANAGEABLE returns the node to
+        # MANAGEABLE, not AVAILABLE.
+        m = self._fail_clean_from_available()
+        m.process_event('manage')
+        m.process_event('clean', target_state=states.MANAGEABLE)
+        self.assertEqual(states.CLEANING, m.current_state)
+        self.assertEqual(states.MANAGEABLE, m.target_state)
+        m.process_event('manage')
+        self.assertEqual(states.MANAGEABLE, m.current_state)

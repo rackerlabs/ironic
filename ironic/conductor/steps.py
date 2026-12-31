@@ -364,9 +364,7 @@ def set_node_cleaning_steps(task, disable_ramdisk=False,
         steps = [s for s in steps
                  if step_id(s) not in disallowed]
 
-    # For manual cleaning, the target provision state is MANAGEABLE, whereas
-    # for automated cleaning, it is AVAILABLE.
-    manual_clean = node.target_provision_state == states.MANAGEABLE
+    manual_clean = utils.is_manual_cleaning(node)
     if not CONF.conductor.log_step_flows_to_syslog:
         LOG.debug(
             'List of the steps for %(type)s cleaning of node %(node)s: '

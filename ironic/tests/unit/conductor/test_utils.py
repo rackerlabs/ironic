@@ -2595,6 +2595,35 @@ class MiscTestCase(db_base.DbTestCase):
         self.assertIn('bar', result)
         self.assertNotIn('foo', result)
 
+    def test_is_manual_cleaning_from_manageable(self):
+        self.node.provision_state = states.CLEANING
+        self.node.target_provision_state = states.MANAGEABLE
+        self.assertTrue(conductor_utils.is_manual_cleaning(self.node))
+
+    def test_is_manual_cleaning_from_available(self):
+        self.node.provision_state = states.CLEANING
+        self.node.target_provision_state = states.AVAILABLE
+        self.node.set_driver_internal_info('manual_cleaning', True)
+        self.assertTrue(conductor_utils.is_manual_cleaning(self.node))
+
+    def test_is_manual_cleaning_automated(self):
+        self.node.provision_state = states.CLEANING
+        self.node.target_provision_state = states.AVAILABLE
+        self.assertFalse(conductor_utils.is_manual_cleaning(self.node))
+
+    @mock.patch.object(fake.FakePower, 'get_power_state', autospec=True)
+    def test_wipe_cleaning_internal_info_manual_cleaning_flag(self,
+                                                              mock_power):
+        mock_power.return_value = states.POWER_OFF
+        self.node.set_driver_internal_info('manual_cleaning', True)
+        self.node.save()
+        with task_manager.acquire(self.context, self.node.uuid,
+                                  shared=False) as task:
+            conductor_utils.wipe_cleaning_internal_info(task)
+            self.assertNotIn('manual_cleaning',
+                             task.node.driver_internal_info)
+            self.assertFalse(conductor_utils.is_manual_cleaning(task.node))
+
 
 class ValidateInstanceInfoTraitsTestCase(tests_base.TestCase):
 

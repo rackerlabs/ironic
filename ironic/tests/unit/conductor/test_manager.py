@@ -3351,6 +3351,55 @@ class DoNodeCleanTestCase(mgr_utils.ServiceSetUpMixin, db_base.DbTestCase):
                 autospec=True)
     @mock.patch('ironic.drivers.modules.fake.FakePower.validate',
                 autospec=True)
+    def test_do_node_clean_from_available(self, mock_power_valid,
+                                          mock_network_valid, mock_spawn):
+        node = obj_utils.create_test_node(
+            self.context, driver='fake-hardware',
+            provision_state=states.AVAILABLE,
+            target_provision_state=states.NOSTATE)
+        self._start_service()
+        clean_steps = [self.deploy_raid]
+        self.service.do_node_clean(self.context, node.uuid, clean_steps)
+        mock_spawn.assert_called_with(
+            self.service, cleaning.do_node_clean, mock.ANY, clean_steps,
+            False, False)
+        node.refresh()
+        # The node returns to AVAILABLE, the default target of cleaning
+        self.assertEqual(states.CLEANING, node.provision_state)
+        self.assertEqual(states.AVAILABLE, node.target_provision_state)
+
+    @mock.patch('ironic.conductor.manager.ConductorManager._spawn_worker',
+                autospec=True)
+    @mock.patch('ironic.drivers.modules.network.flat.FlatNetwork.validate',
+                autospec=True)
+    @mock.patch('ironic.drivers.modules.fake.FakePower.validate',
+                autospec=True)
+    def test_do_node_clean_from_available_with_instance(
+            self, mock_power_valid, mock_network_valid, mock_spawn):
+        node = obj_utils.create_test_node(
+            self.context, driver='fake-hardware',
+            provision_state=states.AVAILABLE,
+            target_provision_state=states.NOSTATE,
+            instance_uuid=uuidutils.generate_uuid())
+        self._start_service()
+        exc = self.assertRaises(messaging.rpc.ExpectedException,
+                                self.service.do_node_clean,
+                                self.context, node.uuid, [self.deploy_raid])
+        # Compare true exception hidden by @messaging.expected_exceptions
+        self.assertEqual(exception.NodeAssociated, exc.exc_info[0])
+        # Starting the service spawns other workers, but not a clean
+        self.assertNotIn(cleaning.do_node_clean,
+                         [c.args[1] for c in mock_spawn.call_args_list])
+        node.refresh()
+        self.assertEqual(states.AVAILABLE, node.provision_state)
+        self.assertEqual(states.NOSTATE, node.target_provision_state)
+
+    @mock.patch('ironic.conductor.manager.ConductorManager._spawn_worker',
+                autospec=True)
+    @mock.patch('ironic.drivers.modules.network.flat.FlatNetwork.validate',
+                autospec=True)
+    @mock.patch('ironic.drivers.modules.fake.FakePower.validate',
+                autospec=True)
     def test_do_node_clean_worker_pool_full(self, mock_power_valid,
                                             mock_network_valid, mock_spawn):
         prv_state = states.MANAGEABLE

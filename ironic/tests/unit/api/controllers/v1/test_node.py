@@ -6720,6 +6720,107 @@ ORHMKeXMO8fcK0By7CiMKwHSXCoEQgfQhWwpMdSsO8LgHCjh87DQc= """
 
     @mock.patch.object(rpcapi.ConductorAPI, 'do_node_clean', autospec=True)
     @mock.patch.object(api_node, '_check_clean_steps', autospec=True)
+    def test_clean_available(self, mock_check, mock_rpcapi):
+        self.node.provision_state = states.AVAILABLE
+        self.node.save()
+        clean_steps = [{"step": "upgrade_firmware", "interface": "deploy"}]
+        ret = self.put_json('/nodes/%s/states/provision' % self.node.uuid,
+                            {'target': states.VERBS['clean'],
+                             'clean_steps': clean_steps},
+                            headers={api_base.Version.string: "1.116"})
+        self.assertEqual(http_client.ACCEPTED, ret.status_code)
+        mock_rpcapi.assert_called_once_with(mock.ANY, mock.ANY, self.node.uuid,
+                                            clean_steps, None,
+                                            topic='test-topic')
+
+    @mock.patch.object(rpcapi.ConductorAPI, 'do_node_clean', autospec=True)
+    @mock.patch.object(api_node, '_check_clean_steps', autospec=True)
+    def test_clean_available_old_api(self, mock_check, mock_rpcapi):
+        self.node.provision_state = states.AVAILABLE
+        self.node.save()
+        clean_steps = [{"step": "upgrade_firmware", "interface": "deploy"}]
+        ret = self.put_json('/nodes/%s/states/provision' % self.node.uuid,
+                            {'target': states.VERBS['clean'],
+                             'clean_steps': clean_steps},
+                            headers={api_base.Version.string: "1.115"},
+                            expect_errors=True)
+        self.assertEqual(http_client.NOT_ACCEPTABLE, ret.status_code)
+        self.assertFalse(mock_rpcapi.called)
+
+    @mock.patch.object(rpcapi.ConductorAPI, 'do_node_clean', autospec=True)
+    @mock.patch.object(api_node, '_check_clean_steps', autospec=True)
+    def test_clean_manageable_old_api_unchanged(self, mock_check,
+                                                mock_rpcapi):
+        # Cleaning from MANAGEABLE keeps working with older versions
+        self.node.provision_state = states.MANAGEABLE
+        self.node.save()
+        clean_steps = [{"step": "upgrade_firmware", "interface": "deploy"}]
+        ret = self.put_json('/nodes/%s/states/provision' % self.node.uuid,
+                            {'target': states.VERBS['clean'],
+                             'clean_steps': clean_steps},
+                            headers={api_base.Version.string: "1.115"})
+        self.assertEqual(http_client.ACCEPTED, ret.status_code)
+
+    @mock.patch.object(api_utils, 'check_owner_policy', autospec=True)
+    @mock.patch.object(rpcapi.ConductorAPI, 'do_node_clean', autospec=True)
+    @mock.patch.object(api_node, '_check_clean_steps', autospec=True)
+    def test_clean_available_checks_policy(self, mock_check, mock_rpcapi,
+                                           mock_policy):
+        self.node.provision_state = states.AVAILABLE
+        self.node.save()
+        clean_steps = [{"step": "upgrade_firmware", "interface": "deploy"}]
+        ret = self.put_json('/nodes/%s/states/provision' % self.node.uuid,
+                            {'target': states.VERBS['clean'],
+                             'clean_steps': clean_steps},
+                            headers={api_base.Version.string: "1.116"})
+        self.assertEqual(http_client.ACCEPTED, ret.status_code)
+        mock_policy.assert_any_call(
+            'node', 'baremetal:node:set_provision_state:clean_available',
+            self.node.owner, self.node.lessee, conceal_node=False)
+
+    @mock.patch.object(api_utils, 'check_owner_policy', autospec=True)
+    @mock.patch.object(rpcapi.ConductorAPI, 'do_node_clean', autospec=True)
+    @mock.patch.object(api_node, '_check_clean_steps', autospec=True)
+    def test_clean_available_policy_forbidden(self, mock_check, mock_rpcapi,
+                                              mock_policy):
+        def _policy(object_type, policy_name, *args, **kwargs):
+            if policy_name.endswith(':clean_available'):
+                raise exception.HTTPForbidden(resource=policy_name)
+
+        mock_policy.side_effect = _policy
+        self.node.provision_state = states.AVAILABLE
+        self.node.save()
+        clean_steps = [{"step": "upgrade_firmware", "interface": "deploy"}]
+        ret = self.put_json('/nodes/%s/states/provision' % self.node.uuid,
+                            {'target': states.VERBS['clean'],
+                             'clean_steps': clean_steps},
+                            headers={api_base.Version.string: "1.116"},
+                            expect_errors=True)
+        self.assertEqual(http_client.FORBIDDEN, ret.status_code)
+        self.assertFalse(mock_rpcapi.called)
+
+    @mock.patch.object(api_utils, 'check_owner_policy', autospec=True)
+    @mock.patch.object(rpcapi.ConductorAPI, 'do_node_clean', autospec=True)
+    @mock.patch.object(api_node, '_check_clean_steps', autospec=True)
+    def test_clean_manageable_skips_available_policy(self, mock_check,
+                                                     mock_rpcapi,
+                                                     mock_policy):
+        self.node.provision_state = states.MANAGEABLE
+        self.node.save()
+        clean_steps = [{"step": "upgrade_firmware", "interface": "deploy"}]
+        ret = self.put_json('/nodes/%s/states/provision' % self.node.uuid,
+                            {'target': states.VERBS['clean'],
+                             'clean_steps': clean_steps},
+                            headers={api_base.Version.string: "1.116"})
+        self.assertEqual(http_client.ACCEPTED, ret.status_code)
+        policies = [c.args[1] for c in mock_policy.call_args_list]
+        self.assertIn('baremetal:node:set_provision_state:clean_steps',
+                      policies)
+        self.assertNotIn(
+            'baremetal:node:set_provision_state:clean_available', policies)
+
+    @mock.patch.object(rpcapi.ConductorAPI, 'do_node_clean', autospec=True)
+    @mock.patch.object(api_node, '_check_clean_steps', autospec=True)
     def test_clean_disable_ramdisk(self, mock_check, mock_rpcapi):
         self.node.provision_state = states.MANAGEABLE
         self.node.save()

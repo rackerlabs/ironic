@@ -188,6 +188,10 @@ machine.add_transition(st.MANAGEABLE, st.CLEANING, 'provide')
 machine.add_transition(st.MANAGEABLE, st.CLEANING, 'clean')
 machine.add_transition(st.CLEANING, st.MANAGEABLE, 'manage')
 
+# From AVAILABLE, a node may be manually cleaned, going back to available
+# after cleaning is completed (the existing CLEANING -> AVAILABLE 'done').
+machine.add_transition(st.AVAILABLE, st.CLEANING, 'clean')
+
 # From AVAILABLE, a node may be made unavailable by managing it
 machine.add_transition(st.AVAILABLE, st.MANAGEABLE, 'manage')
 

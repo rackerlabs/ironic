@@ -1,0 +1,22 @@
+---
+features:
+  - |
+    Nodes in the ``available`` provision state can now be manually cleaned
+    using the ``clean`` provision state verb, starting with API version 1.116.
+    Once cleaning completes, the node returns to ``available`` without going
+    through automated cleaning again, so the requested steps, or runbook,
+    should leave the node fit for its next deployment. A node which has an
+    instance associated cannot be cleaned from the ``available`` state.
+
+    If cleaning fails, the node moves to ``clean failed`` as usual. To recover
+    it, move it to ``manageable``, then either provide it, which runs
+    automated cleaning, or retry the manual cleaning from ``manageable``.
+security:
+  - |
+    Manual cleaning from the ``available`` state is protected by a new policy,
+    ``baremetal:node:set_provision_state:clean_available``, in addition to
+    the existing policies for cleaning. As the node returns to ``available``
+    without automated cleaning, its default is stricter than for cleaning from
+    ``manageable``: it only allows system administrators and administrators
+    (or managers) of the project owning the node. Project members and lessees
+    can still clean nodes from ``manageable``.

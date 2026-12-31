@@ -1276,6 +1276,17 @@ class NodeStatesController(rest.RestController):
                 api.request.context, all_steps,
                 node=rpc_node)
 
+        # NOTE: Manual cleaning from AVAILABLE returns the node to AVAILABLE
+        # without automated cleaning, so it has a stricter policy of its own,
+        # checked whether the steps come from the request or from a runbook.
+        if (target == ir_states.VERBS['clean']
+                and rpc_node.provision_state == ir_states.AVAILABLE):
+            api_utils.check_owner_policy(
+                'node',
+                'baremetal:node:set_provision_state:clean_available',
+                rpc_node['owner'], rpc_node['lessee'],
+                conceal_node=False)
+
         if (target in (ir_states.ACTIVE, ir_states.REBUILD)
                 and rpc_node.maintenance):
             raise exception.NodeInMaintenance(op=_('provisioning'),
@@ -1361,6 +1372,11 @@ class NodeStatesController(rest.RestController):
         if target == ir_states.VERBS['service']:
             if not api_utils.allow_service_verb():
                 raise exception.NotAcceptable()
+
+        if (target == ir_states.VERBS['clean']
+                and rpc_node.provision_state == ir_states.AVAILABLE
+                and not api_utils.allow_clean_available()):
+            raise exception.NotAcceptable()
 
         self._do_provision_action(rpc_node, target, configdrive, clean_steps,
                                   deploy_steps, rescue_password,
